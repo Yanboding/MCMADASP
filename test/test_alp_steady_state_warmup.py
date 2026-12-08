@@ -25,7 +25,8 @@ class _FakeLowerBoundAgent:
         self.calls = []
         _FakeLowerBoundAgent.instances.append(self)
 
-    def calculate_information_relaxation_cost(self, state, sample_path=None, period_weights=None, terminal=None):
+    def calculate_information_relaxation_cost(self, state, sample_path=None, period_weights=None, terminal=None,
+                                              remove_path_noise=False, fixed_actions=None):
         self.calls.append({'state': state, 'sample_path_len': len(sample_path)})
         return 100.0
 

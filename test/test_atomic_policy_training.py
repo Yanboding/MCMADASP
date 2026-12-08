@@ -1,7 +1,10 @@
 """Atomic policy training through run.py, and the commands that generate_params writes for it."""
 import json
+import os
 import pickle
 import shlex
+import subprocess
+import sys
 from unittest.mock import Mock
 
 import numpy as np
@@ -15,6 +18,7 @@ from param_generation import cli, datasets
 from param_generation.caching import training_uid
 from param_generation.experiment_specs import build_variation_test_env
 from param_generation.registry import EXPERIMENT_SPECS
+from metaheuristic_algorithm.ppo_solver import network_coefficients
 import run
 
 EXPERIMENT = 'toy64_lb_capacity'
@@ -35,7 +39,7 @@ AGENT_ARGS_KEYS = {'sample_path_length_proposal', 'policy_network_spec', 'value_
                    'arrival_sample_number', 'max_iterations', 'clip_parameter', 'value_epochs', 'policy_epochs',
                    'batch_size', 'value_learning_rate', 'policy_learning_rate', 'checkpoint_every', 'seed'}
 STATE_KEYS = {'uid', 'record', 'policy_coefficients', 'value_coefficients', 'optimizer_state', 'iteration',
-              'finished', 'log'}
+              'finished', 'log', 'rng_state'}
 
 
 def train_commands(tmp_path, *extra, agent_args=None, dat='train.dat'):
@@ -161,6 +165,55 @@ def test_fields_of_the_penalty_are_in_the_record_only_when_they_are_given(tmp_pa
         assert one_field['uid'] not in (base['uid'], record['uid'])
 
 
+
+def test_update_threads_is_in_the_record_only_when_it_is_given_and_reaches_the_solver(tmp_path, forbid_gurobi,
+                                                                                     monkeypatch):
+    import decision_maker.atomic_action_agent as atomic_action_agent
+    base = small_record(tmp_path)
+    record = small_record(tmp_path, agent_args={**SMALL_AGENT_ARGS, 'update_threads': 2})
+    assert set(base['agent_args']['agent_args']) == AGENT_ARGS_KEYS
+    assert set(record['agent_args']['agent_args']) == AGENT_ARGS_KEYS | {'update_threads'}
+    assert record['agent_args']['agent_args']['update_threads'] == 2
+    assert record['uid'] != base['uid']
+    solve, update_threads = atomic_action_agent.PPOSolver.solve, []
+
+    def recording_solve(solver, agent, sample_path_number, sample_path_proposal, initial_state_sampler, **settings):
+        update_threads.append(settings['update_threads'])
+        return solve(solver, agent, sample_path_number, sample_path_proposal, initial_state_sampler, **settings)
+
+    monkeypatch.setattr(atomic_action_agent.PPOSolver, 'solve', recording_solve)
+    run_record(base)
+    run_record(record)
+    assert update_threads == [None, 2]
+    assert torch.get_num_threads() == 1
+
+
+def test_training_runs_with_one_blas_thread_and_restores_the_limit(tmp_path, forbid_gurobi, monkeypatch):
+    threadpoolctl = pytest.importorskip("threadpoolctl")
+    import decision_maker.atomic_action_agent as atomic_action_agent
+
+    def blas_threads():
+        return {library['filepath']: library['num_threads'] for library in threadpoolctl.threadpool_info()
+                if library['user_api'] == 'blas'}
+
+    if not blas_threads():
+        pytest.skip("no BLAS library is loaded")
+    train, during = atomic_action_agent.AtomicActionAgent.train, []
+
+    def recording_train(self, *args, **kwargs):
+        during.append(blas_threads())
+        return train(self, *args, **kwargs)
+
+    monkeypatch.setattr(atomic_action_agent.AtomicActionAgent, 'train', recording_train)
+    record = small_record(tmp_path)
+    with threadpoolctl.threadpool_limits(limits=2, user_api='blas'):
+        before = blas_threads()
+        run_record(record)
+        after = blas_threads()
+    assert set(before.values()) == {2}
+    assert len(during) == 1 and set(during[0].values()) == {1}
+    assert after == before
+
 def test_reset_init_state_trains_from_the_state_of_the_variant(tmp_path):
     record = small_record(tmp_path, '--reset-init-state')
     assert record['init_state_mode'] == 'shared'
@@ -168,8 +221,8 @@ def test_reset_init_state_trains_from_the_state_of_the_variant(tmp_path):
     assert record['uid'] != small_record(tmp_path)['uid']
 
 
-@pytest.mark.parametrize('option', [['--workers', '1'], ['--policy-centering'], ['--penalty-function', 'linear_penalty'],
-                                    ['--num-init-states', '2']])
+@pytest.mark.parametrize('option', [['--workers', '1'], ['--policy-centering'],
+                                    ['--penalty-function', 'linear_penalty'], ['--num-init-states', '2']])
 def test_atomic_training_rejects_the_options_of_penalty_training(tmp_path, option):
     with pytest.raises(ValueError, match='--method atomic_ppo'):
         train_commands(tmp_path, *option)
@@ -197,9 +250,10 @@ def test_training_record_runs_without_gurobi_and_writes_one_file(tmp_path, forbi
     assert set(saved['optimizer_state']) == {'policy', 'value'}
 
 
-def test_training_record_with_the_penalty_runs_and_is_continued(tmp_path, forbid_gurobi, monkeypatch):
+@pytest.mark.parametrize('scenarios', ['fixed', 'new'])
+def test_training_record_with_the_penalty_runs_and_is_continued(tmp_path, forbid_gurobi, monkeypatch, scenarios):
     record = small_record(tmp_path, agent_args={
-        **SMALL_AGENT_ARGS, 'scenarios': 'fixed', 'penalty': True, 'arrival_expectation': 'exact'})
+        **SMALL_AGENT_ARGS, 'scenarios': scenarios, 'penalty': True, 'arrival_expectation': 'exact'})
     run_record(record)
     uninterrupted = read_policy_file(tmp_path, record)
     assert set(uninterrupted) == STATE_KEYS
@@ -232,16 +286,16 @@ def test_training_record_with_the_penalty_runs_and_is_continued(tmp_path, forbid
 
 
 def test_training_starts_each_iteration_from_newly_generated_states(tmp_path, monkeypatch):
-    from decision_maker.atomic_action_agent import AtomicActionAgent
+    from metaheuristic_algorithm.ppo_solver import PPOSolver
     record = small_record(tmp_path)
     drawn = {}
-    simulate = AtomicActionAgent.simulate
+    simulate = PPOSolver.simulate
 
-    def recording_simulate(self, iteration):
-        drawn[iteration] = self.initial_state_sampler(iteration, self.sample_path_number)
-        return simulate(self, iteration)
+    def recording_simulate(self, agent, scenarios, sample_path_number, sample_path_proposal, initial_state_sampler):
+        drawn[self.iteration] = initial_state_sampler(self.iteration, sample_path_number)
+        return simulate(self, agent, scenarios, sample_path_number, sample_path_proposal, initial_state_sampler)
 
-    monkeypatch.setattr(AtomicActionAgent, 'simulate', recording_simulate)
+    monkeypatch.setattr(PPOSolver, 'simulate', recording_simulate)
     run_record(record)
     assert sorted(drawn) == [0, 1, 2]
     # the generator and the seed that penalty training uses in the mode 'generate'
@@ -256,35 +310,37 @@ def test_training_starts_each_iteration_from_newly_generated_states(tmp_path, mo
 
 def test_shared_mode_starts_every_scenario_from_the_given_state(tmp_path, monkeypatch):
     from decision_maker.atomic_action_agent import AtomicActionAgent
+    from metaheuristic_algorithm.ppo_solver import PPOSolver
     record = small_record(tmp_path, '--reset-init-state')
     batches = []
-    simulate = AtomicActionAgent.simulate
+    simulate = PPOSolver.simulate
 
-    def recording_simulate(self, iteration):
-        batches.append(simulate(self, iteration))
+    def recording_simulate(self, *arguments):
+        batches.append(simulate(self, *arguments))
         return batches[-1]
 
-    monkeypatch.setattr(AtomicActionAgent, 'simulate', recording_simulate)
+    monkeypatch.setattr(PPOSolver, 'simulate', recording_simulate)
     run_record(record)
     env = get_config_by_type('infinite_custom', args=record['env_args']).env
     agent = AtomicActionAgent(env, env.discount_factor, policy_network_spec={'hidden_sizes': [8]})
-    expected = agent.state_features(tuple(np.array(component) for component in record['init_state']))
-    for batch in batches:
-        first_rows = np.flatnonzero(np.append(True, np.diff(batch['scenarios']) != 0))
+    expected = torch.tensor(np.concatenate(
+        [np.array(component, dtype=float) for component in record['init_state']])) / agent.feature_scale
+    for states, *_, scenario_index, weights in batches:
+        first_rows = np.flatnonzero(np.append(True, np.diff(scenario_index) != 0))
         assert len(first_rows) == 4
-        np.testing.assert_allclose(batch['features'][first_rows], np.tile(expected, (4, 1)))
+        np.testing.assert_allclose(states[first_rows] / agent.feature_scale, np.tile(expected, (4, 1)))
 
 
 def test_second_run_skips_a_finished_training(tmp_path, monkeypatch):
-    from decision_maker.atomic_action_agent import AtomicActionAgent
+    from metaheuristic_algorithm.ppo_solver import PPOSolver
     record = small_record(tmp_path)
     run_record(record)
     original = policy_file(tmp_path, record).read_bytes()
 
-    def fail(self, iteration):
+    def fail(self, *arguments):
         raise AssertionError('a finished training was simulated again')
 
-    monkeypatch.setattr(AtomicActionAgent, 'simulate', fail)
+    monkeypatch.setattr(PPOSolver, 'simulate', fail)
     run_record(record, job_id='second')
     assert policy_file(tmp_path, record).read_bytes() == original
 
@@ -382,18 +438,13 @@ def test_build_policy_agent_loads_the_trained_atomic_policy(tmp_path, forbid_gur
     env = get_config_by_type('infinite_custom', args=record['env_args']).env
     agent = run.build_policy_agent(env, 'atomic_ppo', {
         'training_experiment_name': record['experiment_name'], 'training_uid': record['uid']})
-    assert agent.action_selection == 'greedy'
     for name, value in saved['policy_coefficients'].items():
-        np.testing.assert_array_equal(agent.policy_coefficients()[name], value)
+        np.testing.assert_array_equal(network_coefficients(agent.policy_network)[name], value)
     state = tuple(np.array(component) for component in record['env_args']['reset_params']['init_state'])
     obj, (x, y), _ = agent.solve(state, 1)
-    assert any(np.array_equal(x, valid_x) and np.array_equal(y, valid_y) for valid_x, valid_y in env.valid_actions(state))
+    assert any(np.array_equal(x, valid_x) and np.array_equal(y, valid_y)
+               for valid_x, valid_y in env.valid_actions(state))
     assert obj == pytest.approx(env.cost_fn(state, (x, y)))
-
-    sampling = run.build_policy_agent(env, 'atomic_ppo', {
-        'training_experiment_name': record['experiment_name'], 'training_uid': record['uid'],
-        'action_selection': 'sample', 'seed': 4})
-    assert (sampling.action_selection, sampling.seed) == ('sample', 4)
 
 
 def test_build_policy_agent_needs_a_finished_training(tmp_path):
@@ -455,7 +506,6 @@ def test_eval_adds_the_atomic_policy_of_each_variant(tmp_path, forbid_local_trai
             'agent_args': {
                 'training_experiment_name': EXPERIMENT,
                 'training_uid': trained[record['mutate_val']]['uid'],
-                'action_selection': 'greedy',
             },
         }
         assert record['skip_information_relaxation'] is True
@@ -470,8 +520,7 @@ def test_eval_takes_several_atomic_policies_from_the_atomic_policy_spec(tmp_path
     assert affine['experiment_name'] == 'affine_run'
     spec = {
         'atomic_ppo': {'agent_args': SMALL_AGENT_ARGS, 'sample_path_number': 4},
-        'atomic_ppo_affine': {'agent_args': affine_args, 'sample_path_number': 4, 'name': 'affine_run',
-                              'action_selection': 'sample', 'seed': 2},
+        'atomic_ppo_affine': {'agent_args': affine_args, 'sample_path_number': 4, 'name': 'affine_run'},
     }
     records = eval_commands(tmp_path, 'atomic_ppo,atomic_ppo_affine', '--variants', '7',
                             '--atomic-policy-spec', json.dumps(spec))
@@ -479,11 +528,9 @@ def test_eval_takes_several_atomic_policies_from_the_atomic_policy_spec(tmp_path
     for record in records:
         first, second = record['policy_specs']
         assert (first['policy_id'], first['agent_name']) == ('atomic_ppo', 'atomic_ppo')
-        assert first['agent_args'] == {'training_experiment_name': EXPERIMENT, 'training_uid': hidden['uid'],
-                                       'action_selection': 'greedy'}
+        assert first['agent_args'] == {'training_experiment_name': EXPERIMENT, 'training_uid': hidden['uid']}
         assert (second['policy_id'], second['agent_name']) == ('atomic_ppo_affine', 'atomic_ppo')
-        assert second['agent_args'] == {'training_experiment_name': 'affine_run', 'training_uid': affine['uid'],
-                                        'action_selection': 'sample', 'seed': 2}
+        assert second['agent_args'] == {'training_experiment_name': 'affine_run', 'training_uid': affine['uid']}
 
 
 def test_atomic_policy_spec_must_name_atomic_policies_of_the_evaluation(tmp_path, forbid_local_training):
@@ -509,3 +556,51 @@ def test_evaluation_record_runs_the_trained_atomic_policy(tmp_path, monkeypatch,
         assert row['agent_args']['training_uid'] == record['uid']
         assert np.isfinite(row['total_cost']) and row['total_cost'] >= 0
         assert len(row['costs']) == len(evaluation['sample_path']) + 1
+
+
+@pytest.mark.parametrize('spec_field, spec, match', [
+    ('value_network_spec', {'width': 3}, 'width'),
+    ('value_network_spec', {'structure': 'cubic_in_w'}, 'structure'),
+    ('policy_network_spec', {'structure': 'quadratic_in_w'}, 'structure'),
+])
+def test_generation_rejects_an_unknown_field_or_structure_of_a_network_spec(tmp_path, spec_field, spec, match):
+    with pytest.raises(ValueError, match=match):
+        small_record(tmp_path, agent_args={**SMALL_AGENT_ARGS, spec_field: spec})
+    assert not (tmp_path / 'train.dat').exists()
+
+
+def test_structure_of_the_value_network_is_in_the_record_only_when_it_is_given(tmp_path):
+    base = small_record(tmp_path)
+    assert 'structure' not in base['agent_args']['agent_args']['value_network_spec']
+    record = small_record(tmp_path, agent_args={
+        **SMALL_AGENT_ARGS, 'value_network_spec': {'hidden_sizes': [8], 'structure': 'quadratic_in_w'}})
+    assert record['agent_args']['agent_args']['value_network_spec'] == {
+        'hidden_sizes': [8], 'activation': 'tanh', 'structure': 'quadratic_in_w'}
+    assert record['uid'] != base['uid']
+
+
+def test_network_package_is_imported_without_torch():
+    result = subprocess.run(
+        [sys.executable, '-c', "import sys; import decision_maker.network; print('torch' in sys.modules)"],
+        capture_output=True, text=True, cwd=os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.strip() == 'False'
+
+
+def test_generation_keeps_an_affine_structure_without_the_default_hidden_layers(tmp_path):
+    record = small_record(tmp_path, agent_args={**SMALL_AGENT_ARGS, 'value_network_spec': {'structure': 'affine'}})
+    assert record['agent_args']['agent_args']['value_network_spec'] == {'structure': 'affine'}
+
+
+def test_generation_rejects_an_affine_structure_with_hidden_layers(tmp_path):
+    with pytest.raises(ValueError, match='hidden_sizes'):
+        small_record(tmp_path, agent_args={
+            **SMALL_AGENT_ARGS, 'value_network_spec': {'structure': 'affine', 'hidden_sizes': [8]}})
+    assert not (tmp_path / 'train.dat').exists()
+
+
+@pytest.mark.parametrize('spec', [{'hidden_sizes': [], 'activation': 'bogus'}, {'activation': 'bogus'}])
+def test_generation_rejects_an_unknown_activation(tmp_path, spec):
+    with pytest.raises(ValueError, match='activation'):
+        small_record(tmp_path, agent_args={**SMALL_AGENT_ARGS, 'value_network_spec': spec})
+    assert not (tmp_path / 'train.dat').exists()

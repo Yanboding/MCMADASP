@@ -240,7 +240,7 @@ def recipe_saure_ejor_case_study(
 _ATOMIC_TRAIN_OPTIONS = ('--method', '--variants', '--name', '--dat', '--agent-args', '--sample-path-number',
                          '--init-state-seed', '--sample-paths-seed', '--reset-init-state')
 _ATOMIC_POLICY_SPEC_KEYS = ('agent_args', 'sample_path_number', 'init_state_seed', 'sample_paths_seed',
-                            'reset_init_state', 'name', 'action_selection', 'seed')
+                            'reset_init_state', 'name')
 
 
 def build_parser():
@@ -452,8 +452,8 @@ def build_parser():
                  f'starts with {ATOMIC_POLICY_PREFIX}) to the options of its training command: '
                  + ', '.join(_ATOMIC_POLICY_SPEC_KEYS) + '. agent_args, sample_path_number, init_state_seed, '
                  'sample_paths_seed, reset_init_state and name are the values given to train --method atomic_ppo, '
-                 'so that the policy is the training with the same uid; action_selection is greedy (default) or '
-                 'sample, with seed. An id without an entry uses the default training command')
+                 'so that the policy is the training with the same uid. An id without an entry uses the default '
+                 'training command')
 
     eval_parser = sub.add_parser('eval', help='Policy-evaluation sample paths.')
     add_eval_arguments(eval_parser)
@@ -862,11 +862,8 @@ def _atomic_policy_options(args, policy_ids):
 def _atomic_policies(variant_env, atomic_policy_options):
     policies = []
     for policy_id, options in atomic_policy_options.items():
-        options = dict(options)
-        action_selection = options.pop('action_selection', 'greedy')
-        seed = options.pop('seed', None)
         training_record, = _atomic_training_records(variant_env, **options)
-        policies.append(build_atomic_policy(training_record, policy_id, action_selection, seed))
+        policies.append(build_atomic_policy(training_record, policy_id))
     return policies
 
 

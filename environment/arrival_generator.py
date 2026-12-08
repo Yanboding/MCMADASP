@@ -2,7 +2,7 @@ from collections import defaultdict
 from pprint import pprint
 
 import numpy as np
-from itertools import combinations, product
+from itertools import combinations
 from scipy.stats import qmc, poisson, multinomial, geom, binom
 
 class MultiClassPoissonArrivalGenerator:
@@ -36,6 +36,11 @@ class MultiClassPoissonArrivalGenerator:
         support = np.arange(self.maximum_arrival + 1, dtype=float)
         self.expected_total_arrival = float(support @ self.truncate_poisson_pmf)
         self.mean_by_type = self.expected_total_arrival * self.type_probs
+        # E[delta_i delta_j] = E[T(T - 1)] p_i p_j + 1{i = j} E[T] p_i for the total T split by a multinomial.
+        type_probabilities = np.asarray(self.type_probs, dtype=float)
+        factorial_moment = (support * (support - 1)) @ self.truncate_poisson_pmf
+        self.second_moment_by_type = (factorial_moment * np.outer(type_probabilities, type_probabilities)
+                                      + np.diag(self.expected_total_arrival * type_probabilities))
         self.num_types = len(self.type_probs)
         self.type_cdf = np.cumsum(self.type_probs)
         self.type_cdf[-1] = 1.0  # Ensure numerical stability
@@ -58,14 +63,18 @@ class MultiClassPoissonArrivalGenerator:
     def set_geom_p(self, geom_p):
         self.geom_p = geom_p
 
-    def rvs(self, size=1, rng=None):
+    def rvs(self, size=1, rng=None, as_tensor=False):
         rng = self.rng if rng is None else rng
         N_values = rng.choice(
             self.maximum_arrival + 1, size=size, p=self.truncate_poisson_pmf
         )
-        arrivals = np.array([
-            rng.multinomial(N, self.type_probs) for N in N_values
-        ])
+        if len(N_values) == 0:
+            return np.array([])
+        arrivals = rng.multinomial(N_values, self.type_probs)
+        if as_tensor:
+            # Torch mode: the arrival vectors as a float64 tensor. PyTorch is imported only here.
+            import torch
+            return torch.from_numpy(arrivals).to(torch.float64)
         return arrivals
     
     def simulate_arrival_path(self, uniform_samples,  size, is_positive_integer_support=False):
@@ -139,24 +148,6 @@ class MultiClassPoissonArrivalGenerator:
         if self._arrivals_with_probs == None:
             self._arrivals_with_probs = self._precompute_all_states()
         return self._arrivals_with_probs
-
-    def get_sample_paths_with_prob(self, period_num):
-        if self._arrivals_with_probs == None:
-            self._arrivals_with_probs = self._precompute_all_states()
-        single_period_states = self._arrivals_with_probs
-
-        all_paths = []
-        path_probs = []
-        for path_states in product(single_period_states, repeat=period_num):
-            path_prob = 1.0
-            zero_holder = [0] * len(self.type_probs)
-            path_vecs = [zero_holder]
-            for (p, vec) in path_states:
-                path_prob *= p
-                path_vecs.append(vec)
-            all_paths.append(path_vecs)
-            path_probs.append(path_prob)
-        return np.array(path_probs), np.array(all_paths)
 
 
     

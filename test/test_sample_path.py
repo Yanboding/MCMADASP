@@ -10,6 +10,7 @@ from importance_sampling import (
     SamplePath,
     Terminal,
     TruncatedGeometricLengthProposal,
+    arrays_from_sample_paths,
     sample_path_from_record,
 )
 
@@ -118,6 +119,26 @@ def test_toy_env_default_proposal_matches_its_generator():
     env = config.env
     paths = ArrivalGeneratorSamplePathProposal().sample_paths(env.arrival_generator, 8, env.discount_factor)
     assert all(np.all(p.survival_weights == 1.0) for p in paths)
+
+
+def test_arrays_from_sample_paths_pads_every_path_to_the_longest():
+    proposal = GeometricLengthProposal(discount_factor_proposal=0.9)
+    paths = proposal.sample_paths(generator(0.95, seed=5), 16, 0.95)
+    lengths = [path.length for path in paths]
+    assert len(set(lengths)) > 1
+    longest = max(lengths)
+    expected_arrivals = np.zeros((16, longest, 3))
+    expected_ratios = np.ones((16, longest))
+    for row, path in enumerate(paths):
+        expected_arrivals[row, :path.length] = path.arrivals
+        expected_ratios[row, :path.length] = path.likelihood_ratios
+
+    found_lengths, found_arrivals, found_ratios = arrays_from_sample_paths(paths, num_types=3)
+
+    np.testing.assert_array_equal(found_lengths, lengths)
+    assert found_arrivals.dtype == float and found_ratios.dtype == float
+    np.testing.assert_array_equal(found_arrivals, expected_arrivals)
+    np.testing.assert_array_equal(found_ratios, expected_ratios)
 
 
 if __name__ == '__main__':

@@ -199,7 +199,7 @@ def _atomic_policy_file(experiment_name, uid):
     return os.path.join('experiments', 'results', experiment_name, 'atomic_policy', f'{uid}.pkl')
 
 
-def build_atomic_policy_agent(env, training_experiment_name, training_uid, action_selection='greedy', seed=0):
+def build_atomic_policy_agent(env, training_experiment_name, training_uid):
     # PyTorch is imported here so that every other policy runs without it.
     import torch
     from decision_maker.atomic_action_agent import AtomicActionAgent
@@ -217,8 +217,6 @@ def build_atomic_policy_agent(env, training_experiment_name, training_uid, actio
         discount_factor=env.discount_factor,
         policy_network_spec=training_agent_args['policy_network_spec'],
         policy_coefficients=saved['policy_coefficients'],
-        action_selection=action_selection,
-        seed=seed,
     )
 
 
@@ -1184,15 +1182,27 @@ def train_atomic_policy_for_env(
     agent = AtomicActionAgent(
         env,
         discount_factor=env.discount_factor,
-        sample_path_number=sample_path_number,
-        initial_state_sampler=_atomic_initial_state_sampler(env_args, init_state_mode, init_state, init_state_seed),
-        **inner,
+        policy_network_spec=inner.pop('policy_network_spec'),
+        seed=inner.pop('seed', 0),
     )
 
     def checkpoint(state):
         atomic_pickle_dump(output_file, {'uid': uid, 'record': record, **state})
 
-    state = agent.train(checkpoint=checkpoint, state=saved, **solver_options)
+    # One BLAS thread during the training: more threads only compete with PyTorch for the cores.
+    import contextlib
+    try:
+        from threadpoolctl import threadpool_limits
+        blas_thread_limit = threadpool_limits(limits=1, user_api='blas')
+    except ImportError:
+        blas_thread_limit = contextlib.nullcontext()
+    with blas_thread_limit:
+        state = agent.train(
+            sample_path_number=sample_path_number,
+            initial_state_sampler=_atomic_initial_state_sampler(env_args, init_state_mode, init_state, init_state_seed),
+            # The record's key of this flag is penalty.
+            is_cv_included=inner.pop('penalty', False),
+            checkpoint=checkpoint, state=saved, **inner, **solver_options)
     return {'uid': uid, 'record': record, **state}
 
 

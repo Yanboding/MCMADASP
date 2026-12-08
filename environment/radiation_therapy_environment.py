@@ -201,15 +201,6 @@ class RTEnv:
         new_bookings = numpy_shift(post_action_bookings, num_places=-1)
         return new_bookings
 
-    def transition_dynamic(self, state, action):
-        cost = self.cost_fn(state, action)
-        res = []
-        for prob, delta in self.arrival_generator.get_system_dynamic():
-            next_state = self.get_next_state(state, action, delta)
-            done = False
-            res.append([prob, next_state, cost, done])
-        return res
-
     def reset(self, init_state=None, t=1, new_arrivals=None, percentage_occupied=0.99):
         self.t = t
         self.tau = 0

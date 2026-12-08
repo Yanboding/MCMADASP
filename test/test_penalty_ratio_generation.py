@@ -45,7 +45,7 @@ def test_record_loader_returns_record_with_file():
 def _generate(penalty_ratios, folder, random_init=False):
     return generate_test_paths_and_init_state(
         test_envs=make_test_envs(),
-        test_sample_path_num=2,
+        test_sample_path_num=10,
         warm_up_periods=0,
         num_periods=None,
         dat_file=None,
@@ -68,7 +68,7 @@ def test_records_carry_grid_and_coefficients_source():
         with mock.patch.object(datasets, 'train_penalty_coefficients',
                                side_effect=AssertionError('must not train')):
             records = _generate([0.5, 1.5], tmp)
-    assert len(records) == 2
+    assert len(records) == 10
     for record in records:
         assert record['penalty_ratios'] == [0.0, 0.5, 1.0, 1.5]
         assert record['policy_specs'] == []

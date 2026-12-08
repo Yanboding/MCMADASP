@@ -1,4 +1,5 @@
-from importance_sampling.sample_path import SamplePath, Terminal, parse_terminal, sample_path_from_record
+from importance_sampling.sample_path import (
+    SamplePath, Terminal, arrays_from_sample_paths, parse_terminal, sample_path_from_record)
 from importance_sampling.proposals import (
     ArrivalGeneratorSamplePathProposal,
     FixedLengthProposal,
@@ -14,6 +15,7 @@ __all__ = [
     'Terminal',
     'parse_terminal',
     'sample_path_from_record',
+    'arrays_from_sample_paths',
     'ArrivalGeneratorSamplePathProposal',
     'FixedLengthProposal',
     'GeometricLengthProposal',

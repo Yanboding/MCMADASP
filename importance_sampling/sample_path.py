@@ -50,3 +50,17 @@ def sample_path_from_record(sample_path, period_weights=None, terminal=None):
                 f"{len(arrivals) + 1} periods")
         weights = weights[:len(arrivals) + 1]
     return SamplePath(arrivals, terminal, weights, None)
+
+
+def arrays_from_sample_paths(paths, num_types):
+    """The lengths of the paths, and their arrivals and likelihood ratios padded to the longest path: arrivals
+    zero and likelihood ratios one after the end of a path."""
+    lengths = np.array([path.length for path in paths])
+    longest = lengths.max() if len(paths) else 0
+    arrivals = np.zeros((len(paths), longest, num_types))
+    likelihood_ratios = np.ones((len(paths), longest))
+    for row, path in enumerate(paths):
+        arrivals[row, :path.length] = path.arrivals
+        if path.likelihood_ratios is not None:
+            likelihood_ratios[row, :path.length] = path.likelihood_ratios
+    return lengths, arrivals, likelihood_ratios

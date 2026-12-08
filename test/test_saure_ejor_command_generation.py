@@ -189,7 +189,7 @@ class TestSaureEjorRecipe(unittest.TestCase):
             'param_generation.datasets.train_alp_coefficients', return_value=alp_result
         ):
             return recipe_saure_ejor_case_study(
-                test_sample_path_num=4,
+                test_sample_path_num=10,
                 warm_up_periods=6,
                 evaluation_periods=5,
                 num_groups=2,
@@ -228,7 +228,7 @@ class TestSaureEjorRecipe(unittest.TestCase):
                 'param_generation.datasets.train_alp_coefficients', return_value=alp_result
             ):
                 replication, steady_state = recipe_saure_ejor_case_study(
-                    test_sample_path_num=2,
+                    test_sample_path_num=10,
                     warm_up_periods=3,
                     evaluation_periods=2,
                     num_groups=1,
@@ -244,8 +244,8 @@ class TestSaureEjorRecipe(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp_dir:
             replication, steady_state = self._run_recipe(tmp_dir)
 
-            self.assertEqual(len(replication), 4)
-            self.assertEqual(len(steady_state), 4)
+            self.assertEqual(len(replication), 10)
+            self.assertEqual(len(steady_state), 10)
             with open(os.path.join(tmp_dir, 'table.dat')) as f:
                 lines = f.readlines()
             self.assertEqual(len(lines), 2)
@@ -254,7 +254,7 @@ class TestSaureEjorRecipe(unittest.TestCase):
                 payload = line[line.index("'") + 1:line.rindex("'")]
                 parsed_lines.append(json.loads(payload))
             parsed = [record for group in parsed_lines for record in group]
-            self.assertEqual(len(parsed), 8)
+            self.assertEqual(len(parsed), 20)
             self.assertTrue(lines[0].startswith('1 '))
             self.assertTrue(lines[1].startswith('2 '))
             self.assertTrue(all(

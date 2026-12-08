@@ -47,14 +47,6 @@ def max_certificate(model):
                 reason=None if valid else 'No valid finite primary MAX solver bound')
 
 
-def centered_value(value, gradient, theta, anchor):
-    return float(value - sum(g * (t - a) for g, t, a in zip(gradient, theta, anchor)))
-
-
-def affine_cut(value, gradient, theta):
-    return float(value - sum(g * t for g, t in zip(gradient, theta))), list(map(float, gradient))
-
-
 def path_record(path_id, path, stratum, weight, policy_control_variate, policy_penalty_at_reference, ir):
     def difference(other, adjustment=0.):
         a, b = ir['fitted']['objective'], ir[other]['objective']

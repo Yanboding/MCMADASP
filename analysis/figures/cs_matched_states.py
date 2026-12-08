@@ -32,8 +32,9 @@ FEW_SESSIONS, MEDIUM_SESSIONS = 5, 20
 
 # class of a type from its waiting-time target in workdays (target index + 1)
 CLASS_OF_WORKDAYS = {1: 'urgent', 5: 'five', 10: 'ten'}
-ROW_TITLES = {'urgent': '(a) Urgent\ntreatments (%)', 'five': '(b) Five-day target\ntreatments (%)',
-              'ten': '(c) Ten-day target\ntreatments (%)'}
+CLASS_TITLES = {'urgent': 'Urgent\ntreatments (%)', 'five': 'Five-day target\ntreatments (%)',
+                'ten': 'Ten-day target\ntreatments (%)'}
+ROW_TITLES = {c: f'({letter}) {title}' for letter, (c, title) in zip('abc', CLASS_TITLES.items())}
 # waiting-time bins (label, first day, last day + 1); the five-day row splits off the last day before the target
 BINS4 = [('[0, 1)', 0, 1), ('[1, 5)', 1, 5), ('[5, 10)', 5, 10), ('[10, 20)', 10, 20)]
 BINS5 = [('[0, 1)', 0, 1), ('[1, 4)', 1, 4), ('[4, 5)', 4, 5), ('[5, 10)', 5, 10), ('[10, 20)', 10, 20)]
@@ -188,65 +189,93 @@ def font_name():
     return 'Times New Roman' if 'Times New Roman' in have else 'Liberation Serif'
 
 
+def group_titles(cutoffs):
+    """Title of each group of periods from the two cut points in percent."""
+    return dict(zip(GROUPS, (f'Less than {cutoffs[0]}% booked', f'{cutoffs[0]}% to {cutoffs[1]}% booked',
+                             f'At least {cutoffs[1]}% booked')))
+
+
+def rc_params():
+    return {'font.family': [font_name()], 'mathtext.fontset': 'stix', 'svg.fonttype': 'path',
+            'svg.hashsalt': 'cs_matched_states', 'font.size': 9, 'axes.titlesize': 9, 'axes.labelsize': 9,
+            'xtick.labelsize': 8.5, 'ytick.labelsize': 8.5, 'legend.fontsize': 9,
+            'axes.linewidth': 0.6, 'xtick.major.width': 0.6, 'ytick.major.width': 0.6}
+
+
+def policy_handles():
+    """One legend handle per policy: its three shades side by side."""
+    from matplotlib.patches import Patch
+    return [tuple(Patch(facecolor=col, edgecolor='white', linewidth=0.5) for col in RAMP[p]) for p in ('ALP', 'PH')]
+
+
+def class_handles(spec, c):
+    """Legend handles and labels of a class: one pair of shades (ALP, PH) per group of types."""
+    from matplotlib.patches import Patch
+    lab = spec['labels'][c]
+    handles = [tuple(Patch(facecolor=RAMP[p][lv], edgecolor='white', linewidth=0.5) for p in ('ALP', 'PH')) for lv in lab]
+    return handles, list(lab.values())
+
+
+def handler_map():
+    from matplotlib.legend_handler import HandlerTuple
+    return {tuple: HandlerTuple(ndivide=None, pad=0.0)}
+
+
+def draw_panel(ax, table, spec, g, c, w=0.38):
+    """Bars, bar labels, axes and target line of class c in group g; the title and the y label are left to the caller."""
+    bins = BINS[c]
+    x = np.arange(len(bins))
+    for p, off in (('ALP', -w / 2 - 0.02), ('PH', w / 2 + 0.02)):
+        arr = shares(table, g, p, spec['classes'][c], bins, spec['level'])
+        bottom = np.zeros(len(bins))
+        for lv in range(3):
+            ax.bar(x + off, arr[:, lv], w, bottom=bottom, color=RAMP[p][lv], edgecolor='white', linewidth=0.5)
+            bottom += arr[:, lv]
+        for xi, tot in zip(x, bottom):
+            ax.text(xi + off, tot + 1.5, f'{tot:.0f}', ha='center', va='bottom', fontsize=6.6, color=INK)
+    ax.set_xticks(x)
+    ax.set_xticklabels([b[0] for b in bins])
+    if len(bins) == 5:
+        ax.tick_params(axis='x', labelsize=7.6)
+    ax.set_ylim(0, 112)
+    ax.set_yticks([0, 25, 50, 75, 100])
+    ax.yaxis.grid(True, color=GRID, linewidth=0.6)
+    ax.set_axisbelow(True)
+    for s in ('top', 'right'):
+        ax.spines[s].set_visible(False)
+    for s in ('left', 'bottom'):
+        ax.spines[s].set_color(MUTED)
+    ax.tick_params(colors=INK, length=2.5)
+    ax.axvline(dashed_after(bins, spec['workdays'][c]) - 0.5, color=MUTED, linewidth=0.8, linestyle=(0, (3, 2)))
+    ax.set_xlabel('Waiting time (days)')
+
+
 def plot_figure(table, spec, cutoffs, out_path, dpi=300):
     import matplotlib
     matplotlib.use('Agg')
     import matplotlib.pyplot as plt
-    from matplotlib.legend_handler import HandlerTuple
-    from matplotlib.patches import Patch
 
-    rc = {'font.family': [font_name()], 'mathtext.fontset': 'stix', 'svg.fonttype': 'path', 'svg.hashsalt': 'cs_matched_states',
-          'font.size': 9, 'axes.titlesize': 9, 'axes.labelsize': 9,
-          'xtick.labelsize': 8.5, 'ytick.labelsize': 8.5, 'legend.fontsize': 9,
-          'axes.linewidth': 0.6, 'xtick.major.width': 0.6, 'ytick.major.width': 0.6}
-    titles = (f'Less than {cutoffs[0]}% booked', f'{cutoffs[0]}% to {cutoffs[1]}% booked', f'At least {cutoffs[1]}% booked')
+    titles = group_titles(cutoffs)
     rows = list(spec['classes'])
-    hm = {tuple: HandlerTuple(ndivide=None, pad=0.0)}
-    with plt.rc_context(rc):
+    hm = handler_map()
+    with plt.rc_context(rc_params()):
         fig, axes = plt.subplots(3, 3, figsize=(6.5, 7.25), sharey=True)
-        w = 0.38
-        for ci, (g, title) in enumerate(zip(GROUPS, titles)):
+        for ci, g in enumerate(GROUPS):
             for ri, c in enumerate(rows):
                 ax = axes[ri, ci]
-                bins = BINS[c]
-                x = np.arange(len(bins))
-                for p, off in (('ALP', -w / 2 - 0.02), ('PH', w / 2 + 0.02)):
-                    arr = shares(table, g, p, spec['classes'][c], bins, spec['level'])
-                    bottom = np.zeros(len(bins))
-                    for lv in range(3):
-                        ax.bar(x + off, arr[:, lv], w, bottom=bottom, color=RAMP[p][lv], edgecolor='white', linewidth=0.5)
-                        bottom += arr[:, lv]
-                    for xi, tot in zip(x, bottom):
-                        ax.text(xi + off, tot + 1.5, f'{tot:.0f}', ha='center', va='bottom', fontsize=6.6, color=INK)
-                ax.set_xticks(x)
-                ax.set_xticklabels([b[0] for b in bins])
-                if len(bins) == 5:
-                    ax.tick_params(axis='x', labelsize=7.6)
-                ax.set_ylim(0, 112)
-                ax.set_yticks([0, 25, 50, 75, 100])
-                ax.yaxis.grid(True, color=GRID, linewidth=0.6)
-                ax.set_axisbelow(True)
-                for s in ('top', 'right'):
-                    ax.spines[s].set_visible(False)
-                for s in ('left', 'bottom'):
-                    ax.spines[s].set_color(MUTED)
-                ax.tick_params(colors=INK, length=2.5)
-                ax.axvline(dashed_after(bins, spec['workdays'][c]) - 0.5, color=MUTED, linewidth=0.8, linestyle=(0, (3, 2)))
-                ax.set_xlabel('Waiting time (days)')
+                draw_panel(ax, table, spec, g, c)
                 if ri == 0:
-                    ax.set_title(title, pad=23)
+                    ax.set_title(titles[g], pad=23)
                 if ci == 0:
                     ax.set_ylabel(ROW_TITLES[c])
-        pol = [tuple(Patch(facecolor=col, edgecolor='white', linewidth=0.5) for col in RAMP[p]) for p in ('ALP', 'PH')]
-        fig.legend(pol, ['ALP policy', 'ALP-based penalized hindsight policy'], loc='upper center', ncol=2, frameon=False,
-                   bbox_to_anchor=(0.5, 1.0), handler_map=hm, handlelength=2.6, columnspacing=2.0)
+        fig.legend(policy_handles(), ['ALP policy', 'ALP-based penalized hindsight policy'], loc='upper center', ncol=2,
+                   frameon=False, bbox_to_anchor=(0.5, 1.0), handler_map=hm, handlelength=2.6, columnspacing=2.0)
         fig.tight_layout(rect=(0, 0, 1, 0.965), w_pad=0.8, h_pad=2.9)
         for ri, c in enumerate(rows):
-            lab = spec['labels'][c]
-            hs = [tuple(Patch(facecolor=RAMP[p][lv], edgecolor='white', linewidth=0.5) for p in ('ALP', 'PH')) for lv in lab]
+            hs, labels = class_handles(spec, c)
             p0, p2 = axes[ri, 0].get_position(), axes[ri, 2].get_position()
-            fig.legend(hs, list(lab.values()), loc='lower center', bbox_to_anchor=((p0.x0 + p2.x1) / 2, p0.y1 + 0.005),
-                       ncol=len(lab), handler_map=hm, handlelength=1.5, fontsize=7.8, columnspacing=1.6,
+            fig.legend(hs, labels, loc='lower center', bbox_to_anchor=((p0.x0 + p2.x1) / 2, p0.y1 + 0.005),
+                       ncol=len(labels), handler_map=hm, handlelength=1.5, fontsize=7.8, columnspacing=1.6,
                        handletextpad=0.45, frameon=False, borderaxespad=0.0, borderpad=0.15)
         metadata = {'Date': None} if out_path.endswith('.svg') else None
         fig.savefig(out_path, dpi=dpi, facecolor='white', metadata=metadata)

@@ -14,6 +14,7 @@ from param_generation.caching import (
     load_trained_coefficients_from_folder as _load_trained_coefficients_from_folder,
     training_result_path as _training_result_path,
 )
+from decision_maker.network import check_policy_network_spec, check_value_network_spec
 from param_generation.experiment_specs import DEFAULT_ATOMIC_PPO_AGENT_ARGS, OPTIONAL_ATOMIC_PPO_AGENT_ARGS
 from param_generation.command_files import (
     write_command_file,
@@ -544,7 +545,11 @@ def atomic_policy_training_agent_args(env_args, overrides=None):
     unknown = sorted(set(overrides or {}) - known)
     if unknown:
         raise ValueError(f"unknown atomic policy training agent_args {unknown}; use {sorted(known)}")
+    if ((overrides or {}).get('value_network_spec') or {}).get('structure') == 'affine':
+        inner['value_network_spec'] = {}
     _deep_merge(inner, copy.deepcopy(overrides or {}))
+    check_policy_network_spec(inner['policy_network_spec'])
+    check_value_network_spec(inner['value_network_spec'])
     if inner['sample_path_length_proposal'] is None:
         inner['sample_path_length_proposal'] = {
             'type': 'geometric', 'discount_factor_proposal': env_args['discount_factor']}

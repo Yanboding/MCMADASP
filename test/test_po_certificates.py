@@ -1,6 +1,6 @@
 from types import SimpleNamespace
 import pytest
-from experiments.po_certificates import min_certificate, max_certificate, affine_cut, centered_value, path_record
+from experiments.po_certificates import min_certificate, max_certificate, path_record
 
 
 def fake(**kwargs):
@@ -26,13 +26,6 @@ def test_bad_bounds_rejected():
     assert not min_certificate(fake(ObjBound=float('inf')))['bound_valid']
     assert not max_certificate(fake(Status=12))['valid']
     assert not min_certificate(fake(ObjBound=13.))['bound_valid']
-
-
-def test_cut_and_centered_constant():
-    # Feasible incumbent affine schedule is a global upper cut, even if not optimal.
-    intercept, slope = affine_cut(12., [3., -2.], [2., 1.])
-    assert intercept == 8 and slope == [3., -2.]
-    assert centered_value(12., [3., -2.], [2., 1.], [1., 1.]) == 9
 
 
 def test_path_record_preserves_only_costs_bounds_weights_and_controls():

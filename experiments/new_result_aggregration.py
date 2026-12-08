@@ -35,27 +35,6 @@ def booking_day_ranks(shares):
     return ranks
 
 
-def preference_runs(ranks, min_length=3):
-    runs = []
-    start = 0
-    while start < len(ranks):
-        if ranks[start] == 0:
-            start += 1
-            continue
-        end = start
-        step = 0
-        while end + 1 < len(ranks) and ranks[end + 1] != 0:
-            delta = int(ranks[end + 1]) - int(ranks[end])
-            if delta not in (1, -1) or (step and delta != step):
-                break
-            step = delta
-            end += 1
-        if end - start + 1 >= min_length:
-            runs.append((start, end) if step == 1 else (end, start))
-        start = end + 1 if end > start else start + 1
-    return runs
-
-
 def dd_int_factory():
     return defaultdict(int)
 

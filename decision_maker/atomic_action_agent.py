@@ -1,26 +1,12 @@
-import itertools
-import math
-
 import numpy as np
 import torch
 
 from decision_maker import InfiniteRTAgent
-from importance_sampling import Terminal
-from metaheuristic_algorithm.ppo_solver import (
-    PPOSolver,
-    feasible_log_probabilities,
-    load_network_coefficients,
-    network_coefficients,
-)
+from decision_maker.network import build_policy_network, build_value_network
+from decision_maker.network.affine import AffineNetwork
+from metaheuristic_algorithm.ppo_solver import PPOSolver, feasible_log_probabilities, load_network_coefficients
 
-_ACTIVATIONS = {
-    'tanh': torch.nn.Tanh,
-    'relu': torch.nn.ReLU,
-}
-
-# Streams of random numbers that one seed gives. Each is used as default_rng([seed, iteration, stream]).
-_SIMULATE_STREAM = 1
-_ACTION_SELECTION_STREAM = 2
+# Streams of random numbers that one seed gives. Each is used as default_rng([seed, 0, stream]).
 _POLICY_NETWORK_STREAM = 7
 _VALUE_NETWORK_STREAM = 9
 
@@ -29,456 +15,277 @@ _VALUE_NETWORK_STREAM = 9
 _MAXIMUM_ARRIVAL_VECTORS = 100_000
 _VALUE_CHUNK = 200_000
 
-
-def _build_network(input_size, output_size, spec, rng=None):
-    spec = dict(spec or {})
-    hidden_sizes = [int(size) for size in spec.get('hidden_sizes', [])]
-    activation = spec.get('activation', 'tanh')
-    if activation not in _ACTIVATIONS:
-        raise ValueError(f"Unknown activation {activation!r}. Available: {sorted(_ACTIVATIONS)}")
-    sizes = [input_size] + hidden_sizes
-    layers = []
-    for inputs, outputs in zip(sizes[:-1], sizes[1:]):
-        layers.append(torch.nn.Linear(inputs, outputs))
-        layers.append(_ACTIVATIONS[activation]())
-    layers.append(torch.nn.Linear(sizes[-1], output_size))
-    network = torch.nn.Sequential(*layers).double()
-    if rng is not None:
-        # The distribution of the default initialization of torch.nn.Linear, drawn from rng.
-        with torch.no_grad():
-            for layer in network:
-                if isinstance(layer, torch.nn.Linear):
-                    bound = 1.0 / math.sqrt(layer.in_features)
-                    layer.weight.copy_(torch.as_tensor(rng.uniform(-bound, bound, size=tuple(layer.weight.shape))))
-                    layer.bias.copy_(torch.as_tensor(rng.uniform(-bound, bound, size=tuple(layer.bias.shape))))
-    return network
-
-
-def state_feature_size(env):
-    return 2 * env.planning_horizon + env.num_types
-
-
-def build_policy_network(env, spec, rng=None):
-    """Input (u, v, w). Output N * I + 1 scores: booking action (n, i) at index n * I + i, and the
-    end-of-period action at the last index."""
-    return _build_network(state_feature_size(env), env.booking_window_size * env.num_types + 1, spec, rng)
-
-
-def build_value_network(env, spec, rng=None):
-    """Input (u, v, w). Output the value function approximation at the state. With hidden_sizes [] it
-    is an affine function of (u, v, w) with 1 + 2H + I coefficients."""
-    return _build_network(state_feature_size(env), 1, spec, rng)
+# The tolerance of the comparisons of the slots with the capacities and of the waitlist with one patient.
+_TOLERANCE = 1e-9
 
 
 class AtomicActionAgent(InfiniteRTAgent):
     """Randomized step-independent atomic policy. Its policy network gives the probabilities of the
-    atomic actions, and solve() forms the action of a period from the selected atomic actions."""
+    atomic actions. Training samples the atomic actions from these probabilities, and solve() takes the
+    most probable atomic action and forms the action of a period from the selected atomic actions."""
 
-    def __init__(self, env, discount_factor, policy_network_spec, value_network_spec=None,
-                 policy_coefficients=None, action_selection='greedy', seed=0,
-                 sample_path_number=None, sample_path_proposal=None, initial_state_sampler=None,
-                 arrival_sample_number=16, V=None, Q=None, grb_env=None,
-                 scenarios='new', penalty=False, arrival_expectation='sampled'):
-        """scenarios: 'new' draws the scenarios of every iteration anew, and 'fixed' keeps those of the
-        first iteration. penalty: the PPO algorithm with the penalty. arrival_expectation: the
-        expectation over the arrival vector of the next period is the average over
-        arrival_sample_number sampled vectors ('sampled') or the sum over all arrival vectors
-        ('exact')."""
-        super().__init__(env, discount_factor, V, Q, grb_env=grb_env)
-        if action_selection not in ('greedy', 'sample'):
-            raise ValueError(f"action_selection must be 'greedy' or 'sample'; got {action_selection!r}")
-        if scenarios not in ('new', 'fixed'):
-            raise ValueError(f"scenarios must be 'new' or 'fixed'; got {scenarios!r}")
-        if arrival_expectation not in ('sampled', 'exact'):
-            raise ValueError(f"arrival_expectation must be 'sampled' or 'exact'; got {arrival_expectation!r}")
-        self.scenarios = scenarios
-        self.penalty = bool(penalty)
-        self.arrival_expectation = arrival_expectation
-        self._fixed_scenarios = None
-        self._arrival_distribution = None
-        self.action_selection = action_selection
+    def __init__(self, env, discount_factor, policy_network_spec, policy_coefficients=None, seed=0):
+        super().__init__(env, discount_factor)
         self.seed = int(seed)
-        self.sample_path_number = None if sample_path_number is None else int(sample_path_number)
-        self.sample_path_proposal = sample_path_proposal
-        self.initial_state_sampler = initial_state_sampler
-        self.arrival_sample_number = int(arrival_sample_number)
 
         booking_window_size, num_types = env.booking_window_size, env.num_types
         self.end_of_period_action = booking_window_size * num_types
         # Column n * I + i holds the slots that booking action (n, i) adds to every day.
-        self.booking_slots = np.asarray(env.booking_mapping_matrix, dtype=float)
-        self.booking_costs = np.asarray(env.waiting_cost_coeffs, dtype=float).reshape(-1)
-        self.booking_types = np.tile(np.arange(num_types), booking_window_size)
-        feature_scale = np.concatenate([
+        booking_slots = torch.tensor(np.asarray(env.booking_mapping_matrix, dtype=float))
+        self.booking_costs = torch.tensor(np.asarray(env.waiting_cost_coeffs, dtype=float).reshape(-1))
+        self.overtime_costs = torch.tensor(np.asarray(env.overtime_cost_coeffs, dtype=float))
+        self.postponing_costs = torch.tensor(np.asarray(env.postponing_cost_coeffs, dtype=float))
+        booking_types = torch.arange(num_types, dtype=torch.int64).repeat(booking_window_size)
+        # Row n * I + i: the change of (u, v, w) by booking action (n, i) before its slots above the regular
+        # capacity move to overtime. It adds its slots to u and takes one patient from the waitlist of type i.
+        self.booking_state_changes = torch.cat([
+            booking_slots.T, booking_slots.new_zeros((self.end_of_period_action, env.planning_horizon)),
+            -torch.eye(num_types, dtype=torch.float64)[booking_types]], dim=1)
+        # The lengths of u, v and w in a row of states.
+        self.state_sizes = (env.planning_horizon, env.planning_horizon, num_types)
+        # The distinct (day, slots) pairs that the booking actions add, and how many of them each booking
+        # action adds: column n * I + i of booked_pairs_of_actions counts the pairs of action (n, i).
+        days, actions = torch.nonzero(booking_slots, as_tuple=True)
+        pairs, pair_of_entry = torch.unique(
+            torch.stack([days.to(torch.float64), booking_slots[days, actions]]), dim=1, return_inverse=True)
+        self.booked_days, self.booked_slots = pairs[0].to(torch.int64), pairs[1]
+        self.booked_pairs_of_actions = booking_slots.new_zeros((pairs.shape[1], booking_slots.shape[1]))
+        self.booked_pairs_of_actions.index_put_(
+            (pair_of_entry, actions), booking_slots.new_ones(len(actions)), accumulate=True)
+        # Column a counts what can put atomic action a outside the atomic action space: its (day, slots) pairs,
+        # the waitlist entry of its type, and, in the last row, a day whose capacity is already exceeded before
+        # the booking. The end-of-period action has none of them.
+        booking_violations = torch.cat([
+            self.booked_pairs_of_actions, torch.eye(num_types, dtype=torch.float64)[:, booking_types],
+            booking_slots.new_ones((1, self.end_of_period_action))])
+        self.violations_of_actions = torch.cat(
+            [booking_violations, booking_violations.new_zeros((len(booking_violations), 1))], dim=1)
+        # NumPy views of the tables for _feasible_state and _book_state. They share the data of the tensors.
+        self.booked_days_numpy, self.booked_slots_numpy = self.booked_days.numpy(), self.booked_slots.numpy()
+        self.violations_of_actions_numpy = self.violations_of_actions.numpy()
+        self.booking_state_changes_numpy = self.booking_state_changes.numpy()
+        self.booking_costs_numpy, self.overtime_costs_numpy = self.booking_costs.numpy(), self.overtime_costs.numpy()
+        # The features of the networks: u divided by C_r, v divided by C_o, and each w_i divided by 3 times the
+        # mean of the type-i arrivals.
+        feature_scale = torch.tensor(np.concatenate([
             np.full(env.planning_horizon, env.regular_capacity, dtype=float),
             np.full(env.planning_horizon, env.overtime_capacity, dtype=float),
             3.0 * np.asarray(env.arrival_generator.mean_by_type, dtype=float),
-        ])
+        ]))
         feature_scale[feature_scale <= 0] = 1.0
         self.feature_scale = feature_scale
 
-        self.policy_network_spec = dict(policy_network_spec)
         self.policy_network = build_policy_network(
-            env, self.policy_network_spec, np.random.default_rng([self.seed, 0, _POLICY_NETWORK_STREAM]))
+            env, dict(policy_network_spec), np.random.default_rng([self.seed, 0, _POLICY_NETWORK_STREAM]))
         if policy_coefficients is not None:
             load_network_coefficients(self.policy_network, policy_coefficients)
-        self.value_network_spec = None if value_network_spec is None else dict(value_network_spec)
-        self.value_network = None
-        if self.value_network_spec is not None:
-            self.value_network = build_value_network(
-                env, self.value_network_spec, np.random.default_rng([self.seed, 0, _VALUE_NETWORK_STREAM]))
-        self.action_rng = np.random.default_rng([self.seed, 0, _ACTION_SELECTION_STREAM])
 
-    def policy_coefficients(self):
-        return network_coefficients(self.policy_network)
+    # ----- atomic problem, for tensors with one row (u, v, w) per state -----
 
-    # ----- atomic problem, for arrays with one row per state -----
+    def _feasible(self, states):
+        """(rows, N * I + 1) bool. True where the atomic action is in the atomic action space. A booking action
+        is in it when every day is within capacity before it, every (day, slots) pair it adds stays within
+        capacity (a day it adds no slots to is unchanged), and the waitlist of its type is not empty. The
+        violations of every state are counted for every atomic action by one product with
+        violations_of_actions."""
+        regular_bookings, overtime_bookings, waitlist = states.split(self.state_sizes, dim=1)
+        overtime_capacity = self.env.overtime_capacity + _TOLERANCE
+        pair_overtime = torch.clamp(
+            regular_bookings[:, self.booked_days] + self.booked_slots - self.env.regular_capacity, min=0.0)
+        exceeded_pairs = overtime_bookings[:, self.booked_days] + pair_overtime > overtime_capacity
+        empty_waitlist = waitlist < 1 - _TOLERANCE
+        exceeded_before = torch.any(
+            overtime_bookings + torch.clamp(regular_bookings - self.env.regular_capacity, min=0.0) > overtime_capacity,
+            dim=1, keepdim=True)
+        violations = torch.cat([exceeded_pairs, empty_waitlist, exceeded_before], dim=1).to(states.dtype)
+        return violations @ self.violations_of_actions == 0
 
-    def _feasible(self, regular_bookings, overtime_bookings, waitlist):
-        overtime = np.maximum(
-            regular_bookings[:, :, None] + self.booking_slots[None, :, :] - self.env.regular_capacity, 0.0)
-        within_capacity = np.all(
-            overtime_bookings[:, :, None] + overtime <= self.env.overtime_capacity + 1e-9, axis=1)
-        outstanding = waitlist[:, self.booking_types] >= 1 - 1e-9
-        end_of_period = np.ones((len(waitlist), 1), dtype=bool)
-        return np.concatenate([within_capacity & outstanding, end_of_period], axis=1)
+    def _feasible_state(self, state):
+        """The one-state form of _feasible, used by solve: on one state the fixed cost of every operation
+        decides the time, and it is smaller in NumPy. state is (u, v, w) as one NumPy row, and the result is
+        the bool vector over the atomic actions."""
+        horizon = self.env.planning_horizon
+        regular_bookings, overtime_bookings, waitlist = state[:horizon], state[horizon:2 * horizon], state[2 * horizon:]
+        booked_days = self.booked_days_numpy
+        overtime_capacity = self.env.overtime_capacity + _TOLERANCE
+        pair_overtime = np.maximum(
+            regular_bookings[booked_days] + self.booked_slots_numpy - self.env.regular_capacity, 0.0)
+        exceeded_pairs = overtime_bookings[booked_days] + pair_overtime > overtime_capacity
+        empty_waitlist = waitlist < 1 - _TOLERANCE
+        exceeded_before = np.any(
+            overtime_bookings + np.maximum(regular_bookings - self.env.regular_capacity, 0.0) > overtime_capacity)
+        violations = np.concatenate([exceeded_pairs, empty_waitlist, [exceeded_before]]).astype(float)
+        return violations @ self.violations_of_actions_numpy == 0
 
-    def _book(self, regular_bookings, overtime_bookings, waitlist, actions):
-        added_slots = self.booking_slots[:, actions].T
-        overtime = np.maximum(regular_bookings + added_slots - self.env.regular_capacity, 0.0)
-        next_waitlist = waitlist.copy()
-        next_waitlist[np.arange(len(actions)), self.booking_types[actions]] -= 1
-        costs = self.booking_costs[actions] + overtime @ self.env.overtime_cost_coeffs
-        return regular_bookings + added_slots - overtime, overtime_bookings + overtime, next_waitlist, costs
+    def _book(self, states, actions):
+        """The states after the booking actions and their atomic costs. The slots of an action fill the
+        regular capacity first, and the slots above it move from u to v."""
+        horizon = self.env.planning_horizon
+        next_states = states + self.booking_state_changes[actions]
+        overtime = torch.clamp(next_states[:, :horizon] - self.env.regular_capacity, min=0.0)
+        next_states[:, :horizon] -= overtime
+        next_states[:, horizon:2 * horizon] += overtime
+        return next_states, self.booking_costs[actions] + overtime @ self.overtime_costs
 
-    def _features(self, regular_bookings, overtime_bookings, waitlist):
-        return np.concatenate([regular_bookings, overtime_bookings, waitlist], axis=1) / self.feature_scale
+    def _book_state(self, state, action):
+        """The one-state form of _book, used by solve: on one state the fixed cost of every operation decides
+        the time, and it is smaller in NumPy. Returns the state after the booking action and its atomic cost."""
+        horizon = self.env.planning_horizon
+        next_state = state + self.booking_state_changes_numpy[action]
+        overtime = np.maximum(next_state[:horizon] - self.env.regular_capacity, 0.0)
+        next_state[:horizon] -= overtime
+        next_state[horizon:2 * horizon] += overtime
+        return next_state, float(self.booking_costs_numpy[action] + overtime @ self.overtime_costs_numpy)
 
-    def _probabilities(self, features, feasible):
+    def _next_period_states(self, states):
+        """The states after the end-of-period action, before the arrivals: u and v move one day forward, and w
+        is unchanged."""
+        horizon = self.env.planning_horizon
+        empty_day = states.new_zeros((len(states), 1))
+        return torch.cat([states[:, 1:horizon], empty_day, states[:, horizon + 1:2 * horizon], empty_day,
+                          states[:, 2 * horizon:]], dim=1)
+
+    def _probabilities(self, states, feasible):
+        """The probabilities of the atomic actions that the policy network gives at the states."""
         with torch.no_grad():
-            scores = self.policy_network(torch.as_tensor(features))
-            return torch.exp(feasible_log_probabilities(scores, torch.as_tensor(feasible))).numpy()
-
-    @staticmethod
-    def _as_rows(state):
-        return tuple(np.asarray(component, dtype=float)[None, :] for component in state)
-
-    # ----- atomic problem, for one state -----
-
-    def feasible_mask(self, state):
-        """Vector of length N * I + 1. True where the atomic action is in the atomic action space."""
-        return self._feasible(*self._as_rows(state))[0]
-
-    def atomic_step(self, state, action):
-        """The next state and the atomic cost of a booking action, or (None, atomic cost) for the
-        end-of-period action."""
-        action = int(action)
-        if action == self.end_of_period_action:
-            return None, float(self.env.postponing_cost_coeffs @ np.asarray(state[2], dtype=float))
-        if not self.feasible_mask(state)[action]:
-            raise ValueError(f"atomic action {action} is not feasible in state {state}")
-        regular_bookings, overtime_bookings, waitlist, costs = self._book(
-            *self._as_rows(state), np.array([action]))
-        return (regular_bookings[0], overtime_bookings[0], waitlist[0]), float(costs[0])
-
-    def state_features(self, state):
-        """Network input: u divided by C_r, v divided by C_o, and each w_i divided by 3 times the mean
-        of the type-i arrivals."""
-        return self._features(*self._as_rows(state))[0]
-
-    def action_probabilities(self, state):
-        rows = self._as_rows(state)
-        return self._probabilities(self._features(*rows), self._feasible(*rows))[0]
+            return torch.exp(feasible_log_probabilities(self.policy_network(states / self.feature_scale), feasible))
 
     # ----- action of a period -----
 
     def solve(self, state, t):
         num_types = self.env.num_types
-        current = tuple(np.array(component, dtype=float) for component in state)
+        current_state = np.concatenate(state).astype(float)
         advance_scheduling_decision = np.zeros((self.env.booking_window_size, num_types), dtype=int)
         obj_value = 0.0
-        while True:
-            probabilities = self.action_probabilities(current)
-            if self.action_selection == 'greedy':
-                action = int(np.argmax(probabilities))
-            else:
-                action = int(self.action_rng.choice(len(probabilities), p=probabilities))
-            next_state, cost = self.atomic_step(current, action)
-            obj_value += cost
-            if action == self.end_of_period_action:
-                break
-            advance_scheduling_decision[divmod(action, num_types)] += 1
-            current = next_state
+        # No gradient is needed here, and inference mode makes the tensor operations of the policy network cheaper.
+        with torch.inference_mode():
+            while True:
+                feasible = torch.from_numpy(self._feasible_state(current_state))[None, :]
+                probabilities = self._probabilities(torch.from_numpy(current_state)[None, :], feasible)[0]
+                action = int(torch.argmax(probabilities))
+                if action == self.end_of_period_action:
+                    obj_value += float(self.postponing_costs.numpy() @ current_state[2 * self.env.planning_horizon:])
+                    break
+                current_state, cost = self._book_state(current_state, action)
+                obj_value += cost
+                advance_scheduling_decision[divmod(action, num_types)] += 1
         overtime_decision = self.regular_first_overtime(state, advance_scheduling_decision)
         return obj_value, (advance_scheduling_decision, overtime_decision), {}
 
-    # ----- Step 1 of the PPO iteration -----
-
-    def _sample_paths(self, rng):
-        generator = self.env.arrival_generator
-        generator_rng = generator.rng
-        generator.rng = rng
-        try:
-            paths = self.sample_path_proposal.sample_paths(
-                arrival_generator=generator,
-                size=self.sample_path_number,
-                target_discount_factor=self.discount_factor,
-            )
-        finally:
-            generator.rng = generator_rng
-        if any(path.terminal == Terminal.TRUNCATED for path in paths):
-            raise ValueError(
-                "The sample path proposal gives a truncated sample path. The cost from a visited state "
-                "onward has no term for the periods after the truncation, so PPO needs a proposal "
-                "without truncation.")
-        if any(path.length < 1 for path in paths):
-            raise ValueError("Every sample path needs at least one period.")
-        return paths
-
-    def _sample_arrivals(self, rng, size):
-        generator = self.env.arrival_generator
-        totals = rng.choice(generator.maximum_arrival + 1, size=size, p=generator.truncate_poisson_pmf)
-        return rng.multinomial(totals, generator.type_probs)
-
-    def _arrival_vectors(self, rng, rows):
-        """The arrival vectors that the expectation over the arrival vector of the next period uses for
-        `rows` states. Returns (vectors, probabilities). vectors has the shape (rows, number, I), or
-        (1, number, I) when every state takes the same vectors. probabilities is None when the
-        expectation is the average over the vectors."""
-        generator = self.env.arrival_generator
-        if self.value_network_spec is not None and not self.value_network_spec.get('hidden_sizes'):
-            # The expectation of an affine function is its value at the mean arrival.
-            return np.asarray(generator.mean_by_type, dtype=float)[None, None, :], None
-        if self.arrival_expectation == 'sampled':
-            number = self.arrival_sample_number
-            return self._sample_arrivals(rng, rows * number).reshape(rows, number, self.env.num_types), None
-        return self._all_arrival_vectors()
-
-    def _arrival_vector_number(self):
-        """The number of arrival vectors that _arrival_vectors returns for one state."""
-        if self.value_network_spec is not None and not self.value_network_spec.get('hidden_sizes'):
-            return 1
-        if self.arrival_expectation == 'sampled':
-            return self.arrival_sample_number
-        return self._all_arrival_vectors()[0].shape[1]
-
-    def _all_arrival_vectors(self):
-        """Every arrival vector of one period, with the shape (1, number, I), and its probability."""
-        generator = self.env.arrival_generator
-        if self._arrival_distribution is None:
-            num_types, maximum = self.env.num_types, generator.maximum_arrival
-            if math.comb(maximum + num_types, num_types) > _MAXIMUM_ARRIVAL_VECTORS:
-                raise ValueError(
-                    f"arrival_expectation='exact' sums over {math.comb(maximum + num_types, num_types)} arrival "
-                    f"vectors, more than {_MAXIMUM_ARRIVAL_VECTORS}. Use arrival_expectation='sampled'.")
-            type_probabilities = np.asarray(generator.type_probs, dtype=float)
-            vectors, probabilities = [], []
-            for vector in itertools.product(range(maximum + 1), repeat=num_types):
-                total = sum(vector)
-                if total > maximum:
-                    continue
-                # The total is drawn from the truncated Poisson distribution and split by a multinomial.
-                orders = math.factorial(total) / math.prod(math.factorial(count) for count in vector)
-                vectors.append(vector)
-                probabilities.append(
-                    generator.truncate_poisson_pmf[total] * orders * np.prod(type_probabilities ** vector))
-            self._arrival_distribution = (np.array(vectors, dtype=float)[None, :, :], np.array(probabilities))
-        return self._arrival_distribution
-
-    def _draw_scenarios(self, iteration, rng):
-        """Scenario omega has tau = lengths[omega] periods. Row t - 1 of its arrivals is observed after
-        period t, and factors[omega, t - 1] is the likelihood ratio factor of period t. states holds
-        (u, v, w) of the initial states."""
-        scenario_number = self.sample_path_number
-        paths = self._sample_paths(rng)
-        lengths = np.array([path.length for path in paths])
-        arrivals = np.zeros((scenario_number, lengths.max(), self.env.num_types))
-        factors = np.ones((scenario_number, lengths.max()))
-        for scenario, path in enumerate(paths):
-            arrivals[scenario, :path.length] = path.arrivals
-            factors[scenario, :path.length] = path.likelihood_ratios
-
-        initial_states = self.initial_state_sampler(int(iteration), scenario_number)
-        if len(initial_states) != scenario_number:
-            raise ValueError(
-                f"initial_state_sampler returned {len(initial_states)} states for {scenario_number} scenarios")
-        states = tuple(np.array([state[part] for state in initial_states], dtype=float) for part in range(3))
-        return lengths, arrivals, factors, states
-
-    def _scenarios(self, iteration, rng):
-        """The scenarios of one iteration. With scenarios='fixed', every iteration after the first takes
-        the scenarios of the first, also in a training that is continued."""
-        if self.scenarios == 'fixed' and iteration > 0:
-            if self._fixed_scenarios is None:
-                self._fixed_scenarios = self._draw_scenarios(
-                    0, np.random.default_rng([self.seed, 0, _SIMULATE_STREAM]))
-            return self._fixed_scenarios
-        scenarios = self._draw_scenarios(iteration, rng)
-        if self.scenarios == 'fixed':
-            self._fixed_scenarios = scenarios
-        return scenarios
-
-    def simulate(self, iteration):
-        """Runs the scenarios of one iteration with the current policy network. Returns one row per
-        visited pair, sorted by scenario and in path order, as PPOSolver expects."""
-        if self.sample_path_number is None or self.sample_path_proposal is None or self.initial_state_sampler is None:
-            raise ValueError(
-                "simulate needs sample_path_number, sample_path_proposal and initial_state_sampler.")
-        env = self.env
-        horizon, num_types = env.planning_horizon, env.num_types
-        scenario_number = self.sample_path_number
-        iteration = int(iteration)
-        rng = np.random.default_rng([self.seed, iteration, _SIMULATE_STREAM])
-
-        lengths, arrivals, factors, initial_states = self._scenarios(iteration, rng)
-        regular_bookings, overtime_bookings, waitlist = (component.copy() for component in initial_states)
-
-        period = np.ones(scenario_number, dtype=int)
-        active = np.arange(scenario_number)
-        columns = {key: [] for key in (
-            'features', 'feasible', 'actions', 'probabilities', 'costs', 'scenarios', 'periods', 'weights',
-            'next_period_state')}
-        if self.penalty:
-            # The PPO algorithm with the penalty needs the state and the probability of every atomic action.
-            columns['states'], columns['action_probabilities'] = [], []
-        while len(active):
-            u, v, w = regular_bookings[active], overtime_bookings[active], waitlist[active]
-            features = self._features(u, v, w)
-            feasible = self._feasible(u, v, w)
-            probabilities = self._probabilities(features, feasible)
-            # Draw one atomic action per scenario: the first action whose cumulative probability
-            # exceeds the uniform draw. An action of probability zero is never drawn.
-            cumulative = np.cumsum(probabilities, axis=1)
-            draws = rng.random(len(active)) * cumulative[:, -1]
-            actions = np.minimum((cumulative <= draws[:, None]).sum(axis=1), self.end_of_period_action)
-            rows = np.arange(len(active))
-            ends = actions == self.end_of_period_action
-
-            costs = np.empty(len(active))
-            costs[ends] = w[ends] @ env.postponing_cost_coeffs
-            booking_rows = rows[~ends]
-            if len(booking_rows):
-                next_u, next_v, next_w, booking_costs = self._book(
-                    u[booking_rows], v[booking_rows], w[booking_rows], actions[booking_rows])
-                costs[booking_rows] = booking_costs
-                booked = active[booking_rows]
-                regular_bookings[booked], overtime_bookings[booked], waitlist[booked] = next_u, next_v, next_w
-
-            # After the end-of-period action the bookings move one day forward. The arrivals are added
-            # below for the scenario itself and in next_period_features for the action value function.
-            next_period_state = np.zeros((len(active), 2 * horizon + num_types))
-            next_period_state[ends, :horizon - 1] = u[ends, 1:]
-            next_period_state[ends, horizon:2 * horizon - 1] = v[ends, 1:]
-            next_period_state[ends, 2 * horizon:] = w[ends]
-
-            columns['features'].append(features)
-            columns['feasible'].append(feasible)
-            columns['actions'].append(actions)
-            columns['probabilities'].append(probabilities[rows, actions])
-            columns['costs'].append(costs)
-            columns['scenarios'].append(active)
-            columns['periods'].append(period[active])
-            columns['weights'].append(factors[active, period[active] - 1])
-            columns['next_period_state'].append(next_period_state)
-            if self.penalty:
-                columns['states'].append(np.concatenate([u, v, w], axis=1))
-                columns['action_probabilities'].append(probabilities)
-
-            continuing = ends & (period[active] < lengths[active])
-            scenarios = active[continuing]
-            regular_bookings[scenarios] = next_period_state[continuing, :horizon]
-            overtime_bookings[scenarios] = next_period_state[continuing, horizon:2 * horizon]
-            waitlist[scenarios] = w[continuing] + arrivals[scenarios, period[scenarios] - 1]
-            period[scenarios] += 1
-            active = active[~ends | continuing]
-
-        batch = {key: np.concatenate(values) for key, values in columns.items()}
-        order = np.argsort(batch['scenarios'], kind='stable')
-        batch = {key: values[order] for key, values in batch.items()}
-        batch['end_of_period'] = batch['actions'] == self.end_of_period_action
-
-        next_period_state = batch.pop('next_period_state')[batch['end_of_period']]
-        if self.penalty:
-            # With the penalty, action_values computes the action values of all atomic actions.
-            return batch
-        arrival_vectors, probabilities = self._arrival_vectors(rng, len(next_period_state))
-        next_period_states = np.repeat(next_period_state[:, None, :], arrival_vectors.shape[1], axis=1)
-        next_period_states[:, :, 2 * horizon:] += arrival_vectors
-        batch['next_period_features'] = next_period_states / self.feature_scale
-        if probabilities is not None:
-            batch['next_period_weights'] = probabilities
-        return batch
-
-    # ----- Step 1 of the PPO iteration with the penalty -----
-
-    def action_values(self, batch, value, rng):
-        """The action value of every atomic action at every visited state, generated by `value`, a
-        function of the features of states: the atomic cost plus `value` at the next state for a
-        booking action, and the atomic cost plus the discount factor times the expectation of `value`
-        at the first state of the next period for the end-of-period action. Zero where the atomic
-        action is not feasible. rng draws the arrival vectors of arrival_expectation='sampled'."""
-        env = self.env
-        horizon = env.planning_horizon
-        states = np.asarray(batch['states'], dtype=float)
-        feasible = np.asarray(batch['feasible'], dtype=bool)
-        action_values = np.zeros(feasible.shape)
-
-        rows, actions = np.nonzero(feasible[:, :self.end_of_period_action])
-        for start in range(0, len(rows), _VALUE_CHUNK):
-            chunk_rows, chunk_actions = rows[start:start + _VALUE_CHUNK], actions[start:start + _VALUE_CHUNK]
-            u, v, w = np.split(states[chunk_rows], [horizon, 2 * horizon], axis=1)
-            next_u, next_v, next_w, costs = self._book(u, v, w, chunk_actions)
-            action_values[chunk_rows, chunk_actions] = costs + value(self._features(next_u, next_v, next_w))
-
-        # After the end-of-period action the bookings move one day forward, and the arrival vector is
-        # added to the waitlist.
-        next_period_state = np.zeros_like(states)
-        next_period_state[:, :horizon - 1] = states[:, 1:horizon]
-        next_period_state[:, horizon:2 * horizon - 1] = states[:, horizon + 1:2 * horizon]
-        next_period_state[:, 2 * horizon:] = states[:, 2 * horizon:]
-        vector_number = self._arrival_vector_number()
-        chunk = max(1, _VALUE_CHUNK // vector_number)
-        expected_values = np.empty(len(states))
-        for start in range(0, len(states), chunk):
-            part = next_period_state[start:start + chunk]
-            arrival_vectors, probabilities = self._arrival_vectors(rng, len(part))
-            next_states = np.repeat(part[:, None, :], vector_number, axis=1)
-            next_states[:, :, 2 * horizon:] += arrival_vectors
-            values = np.asarray(value((next_states / self.feature_scale).reshape(-1, states.shape[1])))
-            values = values.reshape(len(part), vector_number)
-            expected_values[start:start + chunk] = (
-                values.mean(axis=1) if probabilities is None else values @ probabilities)
-        action_values[:, self.end_of_period_action] = (
-            states[:, 2 * horizon:] @ env.postponing_cost_coeffs + self.discount_factor * expected_values)
-        return action_values
-
     # ----- training -----
 
-    def train(self, max_iterations=200, clip_parameter=0.2, value_epochs=10, policy_epochs=10,
+    def train(self, value_network_spec, sample_path_number, sample_path_proposal, initial_state_sampler,
+              scenarios='new', is_cv_included=False, arrival_expectation='sampled', arrival_sample_number=16,
+              max_iterations=200, clip_parameter=0.2, value_epochs=10, policy_epochs=10,
               batch_size=4096, value_learning_rate=1e-3, policy_learning_rate=3e-4,
-              checkpoint=None, checkpoint_every=10, state=None, verbose=True):
-        """Trains the policy network by PPO. Returns the state of the solver: the coefficients of both
-        networks, the state of the optimizers, the number of finished iterations, and the log."""
-        if self.value_network is None:
+              checkpoint=None, checkpoint_every=10, state=None, verbose=True, update_threads=None):
+        """Trains the policy network by PPO. scenarios: 'new' draws the scenarios of every iteration anew,
+        and 'fixed' keeps those of the first iteration. is_cv_included: True runs the PPO algorithm with the
+        penalty, which includes the martingale control variate. update_threads: the number of threads of PyTorch
+        during the gradient steps of the policy update and of the fit of the value network; None takes all
+        available cores (see available_threads).
+        arrival_expectation: the expectation over the arrival vector of the next period is the average over
+        arrival_sample_number sampled vectors ('sampled') or the sum over all arrival vectors ('exact').
+        Returns the state of the solver: the coefficients of both networks, the state of the optimizers,
+        the number of finished iterations, the log, and the state of the random number generator."""
+        if value_network_spec is None:
             raise ValueError("Training needs value_network_spec.")
+        if scenarios not in ('new', 'fixed'):
+            raise ValueError(f"scenarios must be 'new' or 'fixed'; got {scenarios!r}")
+        if arrival_expectation not in ('sampled', 'exact'):
+            raise ValueError(f"arrival_expectation must be 'sampled' or 'exact'; got {arrival_expectation!r}")
+        value_network = build_value_network(
+            self.env, dict(value_network_spec), np.random.default_rng([self.seed, 0, _VALUE_NETWORK_STREAM]))
+        vector_number = value_network.rows_per_state(self.env.arrival_generator, None)
+        if arrival_expectation == 'exact' and vector_number > _MAXIMUM_ARRIVAL_VECTORS:
+            raise ValueError(
+                f"arrival_expectation='exact' sums over {vector_number} arrival vectors, more than "
+                f"{_MAXIMUM_ARRIVAL_VECTORS}. Use arrival_expectation='sampled'.")
+        # None: the sum over every arrival vector.
+        arrival_sample_number = int(arrival_sample_number) if arrival_expectation == 'sampled' else None
         solver = PPOSolver(
-            policy_network=self.policy_network,
-            value_network=self.value_network,
-            simulate=self.simulate,
-            discount_factor=self.discount_factor,
+            self.policy_network, value_network, self.discount_factor,
+            value_learning_rate=value_learning_rate,
+            policy_learning_rate=policy_learning_rate,
+            is_cv_included=is_cv_included,
+        )
+        return solver.solve(
+            self, int(sample_path_number), sample_path_proposal, initial_state_sampler,
+            scenarios=scenarios,
+            arrival_sample_number=arrival_sample_number,
             max_iterations=max_iterations,
             clip_parameter=clip_parameter,
             value_epochs=value_epochs,
             policy_epochs=policy_epochs,
             batch_size=batch_size,
-            value_learning_rate=value_learning_rate,
-            policy_learning_rate=policy_learning_rate,
-            seed=self.seed,
             checkpoint=checkpoint,
             checkpoint_every=checkpoint_every,
             state=state,
             verbose=verbose,
-            penalty=self.penalty,
-            action_values=self.action_values,
+            update_threads=update_threads,
         )
-        return solver.solve()
+
+    # ----- Step 1 of the PPO iteration with the penalty -----
+
+    def _action_values(self, states, feasible, value, rng, value_network, arrival_sample_number):
+        """The action value of every atomic action at every visited state, generated by `value`, a
+        function of the features of states: the atomic cost plus `value` at the next state for a
+        booking action, and the atomic cost plus the discount factor times the expectation of `value`
+        at the first state of the next period for the end-of-period action. Zero where the atomic
+        action is not feasible. rng draws the arrival vectors of arrival_expectation='sampled'. value_network
+        and arrival_sample_number are those of train."""
+        horizon = self.env.planning_horizon
+        end = self.end_of_period_action
+        generator = self.env.arrival_generator
+        with torch.no_grad():
+            if isinstance(value_network, AffineNetwork):
+                action_values = self._affine_booking_action_values(states, feasible, value)
+            else:
+                action_values = states.new_zeros(feasible.shape)
+                # The blocks of states bound the memory of the next states.
+                block = max(1, _VALUE_CHUNK // end)
+                for start in range(0, len(states), block):
+                    rows = slice(start, start + block)
+                    state_rows, actions = torch.nonzero(feasible[rows, :end], as_tuple=True)
+                    next_states, costs = self._book(states[rows][state_rows], actions)
+                    action_values[start + state_rows, actions] = costs + value(next_states / self.feature_scale)
+
+            # After the end-of-period action, the expectation over the arrival vector that is added to the waitlist.
+            next_period_states = self._next_period_states(states)
+            expected_values = states.new_empty(len(states))
+            chunk = max(1, _VALUE_CHUNK // value_network.rows_per_state(generator, arrival_sample_number))
+            for start in range(0, len(states), chunk):
+                rows, weights = value_network.expectation_over_arrivals(
+                    next_period_states[start:start + chunk], self.feature_scale, generator, arrival_sample_number, rng)
+                values = value(rows.reshape(-1, rows.shape[2])).reshape(rows.shape[:2])
+                expected_values[start:start + chunk] = values.mean(dim=1) if weights is None else values @ weights
+            action_values[:, end] = (states[:, 2 * horizon:] @ self.postponing_costs
+                                     + self.discount_factor * expected_values)
+        return action_values
+
+    def _affine_booking_action_values(self, states, feasible, value):
+        """The table of _action_values with the booking actions filled in, for an affine value function
+        approximation. An affine `value` changes by a fixed amount with a booking action and with the overtime
+        that each of its (day, slots) pairs adds, so the action values come from `value` at the visited states
+        with the overtime of every day moved from u to v, without building the next states. This makes the
+        penalized policy-path costs several times faster."""
+        env, scale, end = self.env, self.feature_scale, self.end_of_period_action
+        horizon, num_types = env.planning_horizon, env.num_types
+        origin = value(scale.new_zeros((1, len(scale))))
+        eye = torch.eye(horizon, dtype=scale.dtype)
+        day_changes = torch.cat([-eye, eye, scale.new_zeros((horizon, num_types))], dim=1) / scale
+        action_parts = self.booking_costs + (value(self.booking_state_changes / scale) - origin)
+        pair_parts = self.overtime_costs[self.booked_days] + (value(day_changes) - origin)[self.booked_days]
+        action_values = states.new_zeros(feasible.shape)
+        # The blocks of states bound the memory of the products with booked_pairs_of_actions.
+        block = max(1, _VALUE_CHUNK // end)
+        for start in range(0, len(states), block):
+            rows = slice(start, start + block)
+            u, v, w = states[rows].split(self.state_sizes, dim=1)
+            overtime = torch.clamp(u - env.regular_capacity, min=0.0)
+            added_overtime = (torch.clamp(u[:, self.booked_days] + self.booked_slots - env.regular_capacity, min=0.0)
+                              - overtime[:, self.booked_days])
+            before = value(torch.cat([u - overtime, v + overtime, w], dim=1) / scale) + overtime @ self.overtime_costs
+            values = before[:, None] + action_parts + (added_overtime * pair_parts) @ self.booked_pairs_of_actions
+            action_values[rows, :end] = torch.where(feasible[rows, :end], values, 0.0)
+        return action_values

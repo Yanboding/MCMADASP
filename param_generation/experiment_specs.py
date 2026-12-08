@@ -37,9 +37,10 @@ DEFAULT_ATOMIC_PPO_AGENT_ARGS = {
 }
 
 # Fields of AtomicActionAgent that a record holds only when --agent-args gives them, so that the uid of a
-# record without them does not change. Without a field the agent takes scenarios='new', penalty=False and
-# arrival_expectation='sampled'.
-OPTIONAL_ATOMIC_PPO_AGENT_ARGS = ('scenarios', 'penalty', 'arrival_expectation')
+# record without them does not change. Without a field the agent takes scenarios='new',
+# is_cv_included=False (the record's key of this flag is penalty), arrival_expectation='sampled' and
+# update_threads=None, all available cores.
+OPTIONAL_ATOMIC_PPO_AGENT_ARGS = ('scenarios', 'penalty', 'arrival_expectation', 'update_threads')
 
 
 class ExperimentSpec:
