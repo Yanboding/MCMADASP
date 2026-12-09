@@ -209,3 +209,6 @@ outputs/
 *.pdf
 
 !data/coefficients/**/*.jsonl
+
+*.md
+!README.md
