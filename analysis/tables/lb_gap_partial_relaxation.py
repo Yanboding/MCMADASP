@@ -18,8 +18,8 @@ from analysis.common import COMMANDS_DIR, DEFAULT_OUT_DIR, RESULTS_ROOT, check_o
 
 LABEL = 'tab:lb_gap_partial_relaxation'
 TEX_FILE = 'lb_gap_partial_relaxation.tex'
-DEFAULT_RECORDS = [os.path.join(RESULTS_ROOT, 'toy64_lb_bounds_summary.jsonl'),
-                   os.path.join(RESULTS_ROOT, 'toy64_lb_capacity_summary.jsonl')]
+DEFAULT_RECORDS = [os.path.join(RESULTS_ROOT, f'toy64_lb_{setting}_bounds')
+                   for setting in ('occupancy', 'type1_share', 'type2_target', 'type1_cost', 'capacity')]
 COMMAND_FILES = [os.path.join(COMMANDS_DIR, 'table_toy64_lb_eval_po.dat'),
                  os.path.join(COMMANDS_DIR, 'table_toy64_capacity_lb_eval_po.dat')]
 BASE = ('toy64_lb_occupancy_bounds', 0.5)

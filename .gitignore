@@ -207,3 +207,5 @@ outputs/
 
 # LaTeX build products
 *.pdf
+
+!data/coefficients/**/*.jsonl
