@@ -81,11 +81,10 @@ def get_valid_allocation_actions(waitlist):
     return np.array(actions)
 
 if __name__ =='__main__':
-    #system_dynamic = get_system_dynamic_fast(10, 30, [0.4, 0.3, 0.2, 0.1])
     class_number = 8
     probability = 1 / class_number
-    system_dynamic = get_system_dynamic(10, 30, [probability] * class_number)
-    print(system_dynamic)
+    actions = get_valid_advance_actions([3]*8, 100)
+    print(actions)
     '''
     probabilities = [item[0] for item in system_dynamic]
     arrivals = [item[1] for item in system_dynamic]

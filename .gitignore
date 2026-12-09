@@ -176,5 +176,34 @@ cython_debug/
 experiments/data
 experiments/figures
 experiments/*.csv
-experiments/*.png
+*.png
 .idea/
+/*.csv
+MISC/
+OUTPUT/
+STATUSES/
+TMP
+*.mps
+gurobi.env
+*.txt
+table.dat
+experiments/data_result
+*jsonl
+*dat
+decision_maker/col_generation_debug.py
+*.lp
+*.ilp
+*.xlsx
+*.json
+*/results
+*/results_backup
+docs/
+# Golden values of the legacy penalty code (test/record_legacy_golden.py)
+!test/golden/legacy_penalty.json
+
+# Generated experiment artifacts
+outputs/
+.DS_Store
+
+# LaTeX build products
+*.pdf
