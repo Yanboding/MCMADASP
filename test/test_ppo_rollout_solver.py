@@ -21,8 +21,8 @@ from metaheuristic_algorithm.ppo_solver import feasible_log_probabilities, netwo
 STATE_KEYS = {'policy_coefficients', 'optimizer_state', 'iteration', 'finished', 'log', 'rng_state',
               'best_coefficients', 'best_iteration', 'heldout_costs', 'best_heldout_costs', 'since_best'}
 LOG_KEYS = {'iteration', 'seconds', 'policy_cost', 'policy_cost_half_window', 'visited_pairs', 'deviation_pairs',
-            'coupled_fraction', 'clipped_objective', 'heldout_cost', 'heldout_change', 'heldout_half_window',
-            'accepted', 'new_best', 'best_heldout_cost', 'best_iteration', 'returned'}
+            'coupled_fraction', 'clipped_objective', 'proposals', 'learning_rate', 'heldout_cost', 'heldout_change',
+            'heldout_half_window', 'accepted', 'new_best', 'best_heldout_cost', 'best_iteration', 'returned'}
 
 
 @pytest.fixture
@@ -412,3 +412,62 @@ def test_solve_defines_one_generator_from_the_seed_and_saves_its_state(env):
     assert result['rng_state'] == solver.rng.bit_generator.state
     assert result['rng_state'] != np.random.default_rng([3, 0, _TRAINING_STREAM]).bit_generator.state
     assert result['rng_state']['bit_generator'] == 'PCG64'
+
+
+# ----- the step of the proposal -----
+
+def constant_heldout_costs(rejected_calls):
+    """A stand-in for heldout_costs: 1000 on every held-out path, a million more at the calls in rejected_calls (the
+    start is call 1), so that those proposals are rejected and every other one is accepted with a change of 0."""
+    calls = {'count': 0}
+
+    def costs(pool, coefficients):
+        calls['count'] += 1
+        return torch.full((4,), 1000.0) + 1e6 * (calls['count'] in rejected_calls)
+    return costs
+
+
+def test_a_rejected_proposal_is_re_proposed_from_the_same_rows_with_half_the_step(env, monkeypatch):
+    monkeypatch.setattr(rollout, 'heldout_costs', constant_heldout_costs(rejected_calls=(2, 3)))
+    evaluations, updates = [], []
+    evaluation, update = PPORolloutSolver.policy_evaluation, PPORolloutSolver.policy_update
+
+    def recording_evaluation(self, *arguments):
+        result = evaluation(self, *arguments)
+        evaluations.append(result[0])
+        return result
+
+    def recording_update(self, features, *arguments):
+        updates.append((features, self.policy_optimizer.param_groups[0]['lr']))
+        return update(self, features, *arguments)
+
+    monkeypatch.setattr(PPORolloutSolver, 'policy_evaluation', recording_evaluation)
+    monkeypatch.setattr(PPORolloutSolver, 'policy_update', recording_update)
+    agent = make_agent(env)
+    solver = PPORolloutSolver(agent.policy_network, env.discount_factor, policy_learning_rate=1e-3)
+    log = solver.solve(agent, **settings(env, max_iterations=2, patience=0))['log']
+    # iteration 1: two rejected proposals, then an accepted one at a quarter of the step; iteration 2: accepted at
+    # half the step, which doubles back to the start value
+    assert len(evaluations) == 2 and len(updates) == 4
+    assert all(torch.equal(features, updates[0][0]) for features, _ in updates[:3])
+    assert not torch.equal(updates[3][0], updates[0][0])
+    assert [step for _, step in updates] == [1e-3, 5e-4, 2.5e-4, 5e-4]
+    assert [row['proposals'] for row in log] == [3, 1]
+    assert [row['learning_rate'] for row in log] == [2.5e-4, 5e-4]
+    assert [row['accepted'] for row in log] == [1, 1]
+    assert [row['heldout_change'] for row in log] == [0.0, 0.0]
+    assert solver.policy_optimizer.param_groups[0]['lr'] == 1e-3
+
+
+def test_re_proposals_stop_after_the_last_halving_and_keep_the_iterate(env, monkeypatch):
+    monkeypatch.setattr(rollout, 'heldout_costs', constant_heldout_costs(rejected_calls=range(2, 100)))
+    agent = make_agent(env)
+    solver = PPORolloutSolver(agent.policy_network, env.discount_factor, policy_learning_rate=1e-3)
+    result = solver.solve(agent, **settings(env, max_iterations=1))
+    row = result['log'][0]
+    assert (row['proposals'], row['accepted'], row['new_best']) == (rollout.MAX_PROPOSALS, 0, 0)
+    assert row['learning_rate'] == pytest.approx(1e-3 / 2 ** (rollout.MAX_PROPOSALS - 1))
+    assert solver.policy_optimizer.param_groups[0]['lr'] == pytest.approx(1e-3 / 2 ** (rollout.MAX_PROPOSALS - 1))
+    for name, value in result['policy_coefficients'].items():
+        np.testing.assert_array_equal(value, result['best_coefficients'][name])
+    assert result['best_iteration'] == 0 and result['since_best'] == 1

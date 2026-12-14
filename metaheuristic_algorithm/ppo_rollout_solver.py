@@ -5,11 +5,13 @@ action is not the greedy action, the most probable one, gets its exact rollout a
 continuation after the sampled action minus the cost of the greedy continuation after the greedy action, both on
 the arrivals of the pair's own sample path. The two continuations are followed until they reach the same first
 state of a period, from where their costs are equal, or until the path ends; a pair whose sampled action is the
-greedy one has advantage 0. Step 2 is the clipped PPO update with these advantages. Step 3 accepts the update unless
-the cost of the greedy policy on a fixed set of held-out sample paths rose significantly, keeps the iterate with
-the lowest held-out cost, and restores it after `patience` iterations without a new best; the policy of a finished
-training is this best iterate. The random start scales the output layer of the policy network so that the greedy
-action has a given mean probability on the held-out states.
+greedy one has advantage 0. Step 2 is the clipped PPO update with these advantages, with the step (learning rate) of
+the optimizer. Step 3 accepts the update unless the cost of the greedy policy on a fixed set of held-out sample paths
+rose significantly; a rejected update is proposed again from the same pairs with half the step, an accepted one
+doubles the step up to its start value. The iterate with the lowest held-out cost is kept and restored after
+`patience` iterations without a new best; the policy of a finished training is this best iterate. The random start
+scales the output layer of the policy network so that the greedy action has a given mean probability on the held-out
+states.
 
 The sample paths of Step 1 and the held-out paths are computed in chunks of CHUNK_PATHS paths by `workers` forked
 processes. Every chunk draws its atomic actions from its own seed, so a training does not depend on the number of
@@ -33,6 +35,8 @@ _HELDOUT_STREAM = 2
 _STATE_KEY_SEED = 20261213
 # Sample paths per task of the worker processes.
 CHUNK_PATHS = 32
+# Proposals of an iteration at most; the last one has the step divided by 2 ** (MAX_PROPOSALS - 1).
+MAX_PROPOSALS = 9
 # Two continuations that book the same patients in another order cost the same, and their costs differ by roundoff
 # only; an advantage below this magnitude is set to 0.
 ROUNDOFF = 1e-6
@@ -52,7 +56,8 @@ def finish_period(agent, states):
     active, alive = states, torch.arange(len(states))
     with torch.no_grad():
         while len(alive):   # one atomic action in every state that is still booking
-            scores = agent.policy_network(active / agent.feature_scale).masked_fill_(~agent._feasible(active), float('-inf'))
+            scores = agent.policy_network(active / agent.feature_scale)
+            scores.masked_fill_(~agent._feasible(active), float('-inf'))
             actions = scores.argmax(dim=1)
             booking = actions != end
             final[alive[~booking]] = active[~booking]
@@ -157,8 +162,9 @@ def rollout_advantages(agent, states, actions, greedy, costs, weights, scenario,
         waiting = torch.nonzero(~done & at_start)[:, 0]
         if len(waiting):
             merging = []
-            for branch, w, p, cost, key in zip(waiting.tolist(), omega[waiting].tolist(), branch_period[waiting].tolist(),
-                                               partial[waiting].tolist(), state_keys(state[waiting]).tolist()):
+            for branch, w, p, cost, key in zip(waiting.tolist(), omega[waiting].tolist(),
+                                               branch_period[waiting].tolist(), partial[waiting].tolist(),
+                                               state_keys(state[waiting]).tolist()):
                 owner = visited.get((w, p, *key))
                 if owner is None:
                     visited[(w, p, *key)] = (1, branch, cost)
@@ -189,8 +195,8 @@ def rollout_advantages(agent, states, actions, greedy, costs, weights, scenario,
     total = partial.tolist()
     resolved = [m is None for m in merged]
     next_of, branch_of, last_of = next_deviation.tolist(), branch_of_row.tolist(), last_of_row.tolist()
-    cumulative_list, before_list, weight_list, action_cost_list = (cumulative.tolist(), before.tolist(), weights.tolist(),
-                                                                    greedy_action_cost.tolist())
+    cumulative_list, before_list, weight_list, action_cost_list = (
+        cumulative.tolist(), before.tolist(), weights.tolist(), greedy_action_cost.tolist())
 
     def dependency(branch):
         (kind, index, _), _ = merged[branch]
@@ -228,10 +234,11 @@ def rollout_advantages(agent, states, actions, greedy, costs, weights, scenario,
     inside = after <= last_of_row[deviation]
     after = after.clamp(max=n - 1)
     k = next_deviation[after]
-    k_branch = branch_of_row[k.clamp(min=0)]
+    k_row = k.clamp(min=0)
+    k_branch = branch_of_row[k_row]
     from_next = torch.where(
         k >= 0,
-        before[k.clamp(min=0)] - before[after] + weights[k.clamp(min=0)] * greedy_action_cost[k_branch] + total[k_branch],
+        before[k_row] - before[after] + weights[k_row] * greedy_action_cost[k_branch] + total[k_branch],
         cumulative[last_of_row[after]] - before[after])
     from_next = torch.where(inside, from_next, 0.0)
     w = weights[deviation]
@@ -279,7 +286,8 @@ def sample_rows(initial_states, scenarios, seed):
         while len(running):   # one atomic action in every path that has not ended
             visited = states[running]
             feasible = agent._feasible(visited)
-            log_probabilities = feasible_log_probabilities(agent.policy_network(visited / agent.feature_scale), feasible)
+            scores = agent.policy_network(visited / agent.feature_scale)
+            log_probabilities = feasible_log_probabilities(scores, feasible)
             # The first atomic action whose cumulative probability exceeds the uniform draw.
             cumulative = torch.cumsum(torch.exp(log_probabilities), dim=1)
             draws = torch.from_numpy(rng.random(len(running))) * cumulative[:, -1]
@@ -327,7 +335,8 @@ def heldout_set(agent, sample_path_proposal, initial_state_sampler, size, discou
     generator_rng = generator.rng
     generator.rng = np.random.default_rng([agent.seed, 0, _HELDOUT_STREAM])
     try:
-        paths = sample_path_proposal.sample_paths(arrival_generator=generator, size=size, target_discount_factor=discount_factor)
+        paths = sample_path_proposal.sample_paths(arrival_generator=generator, size=size,
+                                                  target_discount_factor=discount_factor)
     finally:
         generator.rng = generator_rng
     lengths, arrivals, factors = map(torch.from_numpy, arrays_from_sample_paths(paths, agent.env.num_types))
@@ -503,25 +512,30 @@ class PPORolloutSolver:
         finally:
             torch.set_num_threads(threads)
 
-    def acceptance_test(self, pool, patience, saved):
-        """Step 3. The update is accepted unless the mean paired difference of the held-out costs, after minus
-        before, is above its 95% half-window; a rejected update restores the network and the optimizer to saved
-        (coefficients, optimizer state). An accepted update with a lower held-out cost than the best iterate is
-        the new best. After patience iterations without a new best (0: never) the best iterate is restored.
-        Returns the entries of the log."""
+    def acceptance_test(self, pool, saved):
+        """Step 3 for one proposal. The proposal is accepted unless the mean paired difference of the held-out costs,
+        after minus before, is above its 95% half-window; a rejected proposal restores the network and the optimizer
+        to saved (coefficients, optimizer state). Returns whether it was accepted, the mean difference and the
+        half-window."""
         costs = heldout_costs(pool, network_coefficients(self.policy_network))
         paired = costs - self.costs_on_heldout
         half_window = float(1.96 * paired.std(correction=1) / len(paired) ** 0.5)
         accepted = float(paired.mean()) <= half_window
-        new_best = accepted and float(costs.mean()) < float(self.best_costs_on_heldout.mean())
         if accepted:
             self.costs_on_heldout = costs
         else:
             load_network_coefficients(self.policy_network, saved[0])
             self.policy_optimizer.load_state_dict(copy.deepcopy(saved[1]))
+        return accepted, float(paired.mean()), half_window
+
+    def keep_best(self, accepted, patience):
+        """The best iterate. An accepted proposal with a lower held-out cost than the best iterate is the new best;
+        after patience iterations without a new best (0: never) the best iterate is restored. Returns the entries
+        of the log."""
+        new_best = accepted and float(self.costs_on_heldout.mean()) < float(self.best_costs_on_heldout.mean())
         if new_best:
             self.best_coefficients = network_coefficients(self.policy_network)
-            self.best_iteration, self.best_costs_on_heldout, self.since_best = self.iteration, costs, 0
+            self.best_iteration, self.best_costs_on_heldout, self.since_best = self.iteration, self.costs_on_heldout, 0
         else:
             self.since_best += 1
         returned = patience > 0 and self.since_best >= patience
@@ -529,8 +543,7 @@ class PPORolloutSolver:
             load_network_coefficients(self.policy_network, self.best_coefficients)
             self.costs_on_heldout, self.since_best = self.best_costs_on_heldout, 0
         return {
-            'heldout_cost': float(self.costs_on_heldout.mean()), 'heldout_change': float(paired.mean()),
-            'heldout_half_window': half_window, 'accepted': int(accepted), 'new_best': int(new_best),
+            'heldout_cost': float(self.costs_on_heldout.mean()), 'new_best': int(new_best),
             'best_heldout_cost': float(self.best_costs_on_heldout.mean()), 'best_iteration': self.best_iteration,
             'returned': int(returned),
         }
@@ -540,7 +553,10 @@ class PPORolloutSolver:
               policy_epochs=10, batch_size=4096, checkpoint=None, checkpoint_every=10, state=None, verbose=True,
               update_threads=None):
         """Runs the iterations up to max_iterations and returns the state after the last one, whose policy is the
-        best iterate on the held-out paths.
+        best iterate on the held-out paths. An iteration is Step 1 once, then proposals (Step 2 and Step 3) until one
+        is accepted or MAX_PROPOSALS were made: a rejected proposal halves the step of the optimizer and the next one
+        starts again from the same rows, an accepted proposal doubles the step up to the learning rate given to
+        __init__.
 
         ``agent`` gives the atomic problem: the seed, the feasible atomic actions, the states after a booking action
         and after the end-of-period action, and the policy network. sample_path_number, sample_path_proposal and
@@ -554,7 +570,8 @@ class PPORolloutSolver:
         if not 2 <= heldout_path_number <= sample_path_number:
             raise ValueError(f"heldout_path_number must be between 2 and sample_path_number, got {heldout_path_number} "
                              f"with sample_path_number {sample_path_number}.")
-        heldout = heldout_set(agent, sample_path_proposal, initial_state_sampler, heldout_path_number, self.discount_factor)
+        heldout = heldout_set(agent, sample_path_proposal, initial_state_sampler, heldout_path_number,
+                              self.discount_factor)
         share_with_workers(agent, heldout)
         pool = worker_pool(workers)
         try:
@@ -576,32 +593,46 @@ class PPORolloutSolver:
 
                 # Step 1. Policy evaluation: the visited pairs of new sample paths and their rollout advantages.
                 states, feasible, actions, log_probabilities, costs, weights, scenario, advantages, info = (
-                    self.policy_evaluation(agent, sample_path_number, sample_path_proposal, initial_state_sampler, pool))
+                    self.policy_evaluation(agent, sample_path_number, sample_path_proposal, initial_state_sampler,
+                                           pool))
 
-                # Step 2. Policy update.
-                saved = (network_coefficients(self.policy_network), copy.deepcopy(self.policy_optimizer.state_dict()))
-                objective = self.policy_update(states / agent.feature_scale, feasible, actions, log_probabilities,
-                                               advantages, weights, clip_parameter, policy_epochs, batch_size,
-                                               update_threads)
-
-                # Step 3. Acceptance test on the held-out sample paths.
-                row = {'iteration': self.iteration, 'seconds': 0.0, **info, 'clipped_objective': objective}
-                row.update(self.acceptance_test(pool, patience, saved))
+                # Step 2 and Step 3. Policy update with the step of the optimizer, then the acceptance test on the
+                # held-out sample paths; a rejected proposal is made again from the same rows with half the step.
+                features = states / agent.feature_scale
+                for proposals in range(1, MAX_PROPOSALS + 1):   # one proposal per pass
+                    saved = (network_coefficients(self.policy_network),
+                             copy.deepcopy(self.policy_optimizer.state_dict()))
+                    objective = self.policy_update(features, feasible, actions, log_probabilities, advantages, weights,
+                                                   clip_parameter, policy_epochs, batch_size, update_threads)
+                    accepted, change, half_window = self.acceptance_test(pool, saved)
+                    if accepted or proposals == MAX_PROPOSALS:
+                        break
+                    self.policy_optimizer.param_groups[0]['lr'] /= 2
+                learning_rate = self.policy_optimizer.param_groups[0]['lr']
+                if accepted:
+                    self.policy_optimizer.param_groups[0]['lr'] = min(2 * learning_rate,
+                                                                      self.policy_optimizer.defaults['lr'])
+                row = {'iteration': self.iteration, 'seconds': 0.0, **info, 'clipped_objective': objective,
+                       'proposals': proposals, 'learning_rate': learning_rate, 'heldout_change': change,
+                       'heldout_half_window': half_window, 'accepted': int(accepted)}
+                row.update(self.keep_best(accepted, patience))
                 row['seconds'] = time.time() - start
                 self.log.append(row)
                 if verbose:
-                    print(f"rollout iteration {row['iteration']}/{max_iterations}: policy cost {row['policy_cost']:.2f} "
-                          f"+- {row['policy_cost_half_window']:.2f}, {row['visited_pairs']} visited pairs, "
-                          f"{row['deviation_pairs']} deviation pairs, coupled {row['coupled_fraction']:.2f}, clipped "
-                          f"objective {objective:.4g}, held-out {row['heldout_cost']:.2f} "
+                    print(f"rollout iteration {row['iteration']}/{max_iterations}: policy cost "
+                          f"{row['policy_cost']:.2f} +- {row['policy_cost_half_window']:.2f}, {row['visited_pairs']} "
+                          f"visited pairs, {row['deviation_pairs']} deviation pairs, coupled "
+                          f"{row['coupled_fraction']:.2f}, clipped objective {objective:.4g}, step {learning_rate:.3g} "
+                          f"({proposals} proposals), held-out {row['heldout_cost']:.2f} "
                           f"({'accepted' if row['accepted'] else 'rejected'}, change {row['heldout_change']:+.2f} +- "
                           f"{row['heldout_half_window']:.2f}), best {row['best_heldout_cost']:.2f} at iteration "
                           f"{row['best_iteration']}{', restored' if row['returned'] else ''}, {row['seconds']:.1f}s",
                           flush=True)
-                if self.iteration >= max_iterations:   # the policy of the finished training is the best iterate
+                finished = self.iteration >= max_iterations
+                if finished:   # the policy of the finished training is the best iterate
                     load_network_coefficients(self.policy_network, self.best_coefficients)
                     self.costs_on_heldout = self.best_costs_on_heldout
-                if checkpoint is not None and (self.iteration % checkpoint_every == 0 or self.iteration >= max_iterations):
+                if checkpoint is not None and (self.iteration % checkpoint_every == 0 or finished):
                     checkpoint(self.get_state(max_iterations))
             return self.get_state(max_iterations)
         finally:

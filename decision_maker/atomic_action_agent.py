@@ -235,7 +235,8 @@ class AtomicActionAgent(InfiniteRTAgent):
         """Trains the policy network with exact rollout advantages and the acceptance test on heldout_path_number
         held-out sample paths (PPORolloutSolver). patience: iterations without a new best held-out cost before the
         best iterate is restored. initial_greedy_probability: the mean probability of the greedy action after the
-        random start. workers: the processes of Step 1 and of the held-out costs, None for the cores of the job.
+        random start. policy_learning_rate: the start value of the step, which the acceptance test halves and
+        doubles. workers: the processes of Step 1 and of the held-out costs, None for the cores of the job.
         Returns the state of the solver, whose policy is the best iterate."""
         solver = PPORolloutSolver(self.policy_network, self.discount_factor, policy_learning_rate=policy_learning_rate)
         return solver.solve(
