@@ -491,24 +491,27 @@ class PPORolloutSolver:
                       policy_epochs, batch_size, update_threads):
         """Step 2. The clipped PPO update with the rollout advantages: policy_epochs passes over the rows in
         batches of batch_size, each a gradient step on the clipped objective of the batch divided by its size,
-        with update_threads threads of PyTorch. Returns the clipped objective of all rows after the update."""
+        with update_threads threads of PyTorch. The rows with a zero advantage add nothing to the clipped objective,
+        so only the other rows of a batch go through the network. Returns the clipped objective of all rows after
+        the update."""
         def objective(rows):
             selected = feasible_log_probabilities(
                 self.policy_network(features[rows]), feasible[rows]).gather(1, actions[rows, None])[:, 0]
             return clipped_objective(torch.exp(selected - log_probabilities[rows]), advantages[rows], weights[rows],
                                      clip_parameter)
 
+        nonzero = advantages != 0
         threads = torch.get_num_threads()
         torch.set_num_threads(update_threads)
         try:
             for _ in range(policy_epochs):
                 for rows in torch.from_numpy(self.rng.permutation(len(features))).split(batch_size):   # one step each
-                    loss = objective(rows) / len(rows)
+                    loss = objective(rows[nonzero[rows]]) / len(rows)
                     self.policy_optimizer.zero_grad()
                     loss.backward()
                     self.policy_optimizer.step()
             with torch.no_grad():
-                return float(objective(slice(None)))
+                return float(objective(nonzero))
         finally:
             torch.set_num_threads(threads)
 

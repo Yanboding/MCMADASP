@@ -236,6 +236,60 @@ def test_step_1_does_not_depend_on_the_number_of_worker_processes(env, monkeypat
     assert set(one[-1]) == {'policy_cost', 'policy_cost_half_window', 'visited_pairs', 'deviation_pairs', 'coupled_fraction'}
 
 
+# ----- Step 2: the policy update -----
+
+def update_inputs(agent):
+    rows, _ = sampled_rows(agent, 12, seed=7, discount_factor_proposal=0.95)
+    return (rows['states'] / agent.feature_scale, rows['feasible'], rows['actions'], rows['log_probabilities'],
+            rows['advantages'], rows['weights'])
+
+
+def update_with_all_rows(solver, features, feasible, actions, log_probabilities, advantages, weights,
+                         clip_parameter, policy_epochs, batch_size):
+    def objective(rows):
+        selected = feasible_log_probabilities(
+            solver.policy_network(features[rows]), feasible[rows]).gather(1, actions[rows, None])[:, 0]
+        return rollout.clipped_objective(torch.exp(selected - log_probabilities[rows]), advantages[rows],
+                                         weights[rows], clip_parameter)
+
+    for _ in range(policy_epochs):
+        for rows in torch.from_numpy(solver.rng.permutation(len(features))).split(batch_size):
+            loss = objective(rows) / len(rows)
+            solver.policy_optimizer.zero_grad()
+            loss.backward()
+            solver.policy_optimizer.step()
+    with torch.no_grad():
+        return float(objective(slice(None)))
+
+
+def test_policy_update_evaluates_the_network_only_on_the_rows_with_a_nonzero_advantage(env):
+    agent = make_agent(env)
+    inputs = update_inputs(agent)
+    nonzero = int((inputs[4] != 0).sum())
+    assert 0 < nonzero < len(inputs[4])
+    solver = PPORolloutSolver(agent.policy_network, agent.discount_factor)
+    solver.rng = np.random.default_rng(3)
+    evaluated = []
+    agent.policy_network.register_forward_pre_hook(lambda module, arguments: evaluated.append(len(arguments[0])))
+    solver.policy_update(*inputs, clip_parameter=0.2, policy_epochs=2, batch_size=64, update_threads=1)
+    assert sum(evaluated) == 3 * nonzero
+
+
+def test_policy_update_without_the_zero_advantage_rows_equals_the_update_with_all_rows(env):
+    agent = make_agent(env)
+    inputs = update_inputs(agent)
+    reference = PPORolloutSolver(copy.deepcopy(agent.policy_network), agent.discount_factor)
+    solver = PPORolloutSolver(agent.policy_network, agent.discount_factor)
+    reference.rng, solver.rng = np.random.default_rng(3), np.random.default_rng(3)
+    expected = update_with_all_rows(reference, *inputs, clip_parameter=0.2, policy_epochs=2, batch_size=64)
+    objective = solver.policy_update(*inputs, clip_parameter=0.2, policy_epochs=2, batch_size=64, update_threads=1)
+    assert objective == pytest.approx(expected, rel=1e-9)
+    for parameter, expected_parameter in zip(solver.policy_network.parameters(),
+                                             reference.policy_network.parameters()):
+        torch.testing.assert_close(parameter, expected_parameter, rtol=1e-6, atol=1e-9)
+    assert solver.rng.bit_generator.state == reference.rng.bit_generator.state
+
+
 # ----- the held-out set -----
 
 def test_heldout_set_is_fixed_by_the_seed_and_starts_from_the_first_states_of_the_sampler(env):
