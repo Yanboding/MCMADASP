@@ -15,7 +15,7 @@ from param_generation.caching import (
     training_result_path as _training_result_path,
 )
 from decision_maker.network import check_policy_network_spec, check_value_network_spec
-from param_generation.experiment_specs import DEFAULT_ATOMIC_PPO_AGENT_ARGS, OPTIONAL_ATOMIC_PPO_AGENT_ARGS
+from param_generation.experiment_specs import ATOMIC_TRAINING_AGENT_ARGS
 from param_generation.command_files import (
     write_command_file,
     write_grouped_command_file as _split_list_into_groups,
@@ -535,13 +535,15 @@ def _deep_merge(target, updates):
     return target
 
 
-def atomic_policy_training_agent_args(env_args, overrides=None):
-    """The agent_args of an atomic policy training record: the starting values, with the given
-    overrides of the inner agent_args merged in. A field of OPTIONAL_ATOMIC_PPO_AGENT_ARGS is in the
-    record only when the overrides give it."""
-    agent_args = copy.deepcopy(DEFAULT_ATOMIC_PPO_AGENT_ARGS)
+def atomic_policy_training_agent_args(env_args, overrides=None, method='atomic_ppo'):
+    """The agent_args of an atomic policy training record of the method (atomic_ppo: PPO with a value function
+    approximation, atomic_ppo_rollout: PPO with exact rollout advantages): the starting values, with the given
+    overrides of the inner agent_args merged in. An optional field of the method is in the record only when the
+    overrides give it."""
+    defaults, optional = ATOMIC_TRAINING_AGENT_ARGS[method]
+    agent_args = copy.deepcopy(defaults)
     inner = agent_args['agent_args']
-    known = set(inner) | set(OPTIONAL_ATOMIC_PPO_AGENT_ARGS)
+    known = set(inner) | set(optional)
     unknown = sorted(set(overrides or {}) - known)
     if unknown:
         raise ValueError(f"unknown atomic policy training agent_args {unknown}; use {sorted(known)}")
@@ -549,7 +551,8 @@ def atomic_policy_training_agent_args(env_args, overrides=None):
         inner['value_network_spec'] = {}
     _deep_merge(inner, copy.deepcopy(overrides or {}))
     check_policy_network_spec(inner['policy_network_spec'])
-    check_value_network_spec(inner['value_network_spec'])
+    if 'value_network_spec' in inner:
+        check_value_network_spec(inner['value_network_spec'])
     if inner['sample_path_length_proposal'] is None:
         inner['sample_path_length_proposal'] = {
             'type': 'geometric', 'discount_factor_proposal': env_args['discount_factor']}
@@ -564,10 +567,12 @@ def generate_atomic_policy_training_env(
     init_state_seed=12345,
     sample_paths_seed=42,
     agent_args=None,
+    method='atomic_ppo',
 ):
-    """Emit run.py records that train the atomic policy of every environment by PPO. The record keeps
-    the structure and the uid of the penalty-training record. sample_path_number is the number of
-    scenarios of one PPO iteration, and agent_args overrides the starting values of the training."""
+    """Emit run.py records that train the atomic policy of every environment by PPO (method atomic_ppo) or by
+    PPO with exact rollout advantages (method atomic_ppo_rollout). The record keeps the structure and the uid
+    of the penalty-training record. sample_path_number is the number of scenarios of one iteration, and
+    agent_args overrides the starting values of the training."""
     init_state_mode, normalized_init_state = _normalize_penalty_training_init_state(
         init_state, sample_path_number
     )
@@ -579,7 +584,7 @@ def generate_atomic_policy_training_env(
     for (env_uid, experiment_name, mutate_val), variant in test_envs.items():
         base_env_args = copy.deepcopy(variant['env_args'])
         _pin_sampling_seeds(base_env_args, sample_paths_seed)
-        training_agent_args = atomic_policy_training_agent_args(base_env_args, agent_args)
+        training_agent_args = atomic_policy_training_agent_args(base_env_args, agent_args, method)
 
         save_params = {
             'experiment_name': experiment_name,

@@ -240,7 +240,7 @@ def recipe_saure_ejor_case_study(
 _ATOMIC_TRAIN_OPTIONS = ('--method', '--variants', '--name', '--dat', '--agent-args', '--sample-path-number',
                          '--init-state-seed', '--sample-paths-seed', '--reset-init-state')
 _ATOMIC_POLICY_SPEC_KEYS = ('agent_args', 'sample_path_number', 'init_state_seed', 'sample_paths_seed',
-                            'reset_init_state', 'name')
+                            'reset_init_state', 'name', 'method')
 
 
 def build_parser():
@@ -252,13 +252,15 @@ def build_parser():
     train = sub.add_parser(
         'train', help='ALP, PO or atomic-policy training commands (default: PO).')
     train.add_argument('experiment', choices=sorted([*EXPERIMENT_SPECS, 'figure1']))
-    train.add_argument('--method', choices=('po', 'alp', 'atomic_ppo'), default='po',
+    train.add_argument('--method', choices=('po', 'alp', 'atomic_ppo', 'atomic_ppo_rollout'), default='po',
                        help='alp emits one ALP fit per variant without local training; '
                             'only --variants, --name and --dat apply in ALP mode. '
-                            'atomic_ppo emits one PPO training of the atomic policy per variant; '
+                            'atomic_ppo emits one PPO training of the atomic policy per variant, and '
+                            'atomic_ppo_rollout one training by PPO with exact rollout advantages; '
                             'only ' + ', '.join(_ATOMIC_TRAIN_OPTIONS) + ' apply, --sample-path-number '
                             'is the number of scenarios of one iteration (default 256), and --agent-args '
-                            'overrides the starting values in DEFAULT_ATOMIC_PPO_AGENT_ARGS and takes the fields '
+                            'overrides the starting values in DEFAULT_ATOMIC_PPO_AGENT_ARGS or '
+                            'DEFAULT_ATOMIC_PPO_ROLLOUT_AGENT_ARGS; for atomic_ppo it also takes the fields '
                             'scenarios, penalty and arrival_expectation of the PPO algorithm with the penalty')
     train.add_argument('--variants', default=None,
                        help='comma-separated mutate_val values to keep '
@@ -451,8 +453,9 @@ def build_parser():
             help='JSON file, or inline JSON object, mapping each atomic policy id of --policies (an id that '
                  f'starts with {ATOMIC_POLICY_PREFIX}) to the options of its training command: '
                  + ', '.join(_ATOMIC_POLICY_SPEC_KEYS) + '. agent_args, sample_path_number, init_state_seed, '
-                 'sample_paths_seed, reset_init_state and name are the values given to train --method atomic_ppo, '
-                 'so that the policy is the training with the same uid. An id without an entry uses the default '
+                 'sample_paths_seed, reset_init_state and name are the values given to train --method atomic_ppo '
+                 'or atomic_ppo_rollout (the option method, default atomic_ppo), so that the policy is the training '
+                 'with the same uid. An id without an entry uses the default '
                  'training command')
 
     eval_parser = sub.add_parser('eval', help='Policy-evaluation sample paths.')
@@ -789,7 +792,7 @@ def _figure1_train_inputs(args):
 
 
 def _atomic_training_records(test_envs, agent_args=None, sample_path_number=None, init_state_seed=12345,
-                             sample_paths_seed=None, reset_init_state=False, name=None):
+                             sample_paths_seed=None, reset_init_state=False, name=None, method='atomic_ppo'):
     """The atomic policy training record of every variant. Training and evaluation both build the
     records here, so that an evaluation finds the trained policy by the uid of its training."""
     if isinstance(agent_args, str):
@@ -814,6 +817,7 @@ def _atomic_training_records(test_envs, agent_args=None, sample_path_number=None
             init_state_seed=init_state_seed,
             sample_paths_seed=42 if sample_paths_seed is None else sample_paths_seed,
             agent_args=agent_args,
+            method=method,
         ))
     if name is not None:
         for record in records:
@@ -823,13 +827,13 @@ def _atomic_training_records(test_envs, agent_args=None, sample_path_number=None
 
 def _run_atomic_train(args):
     if args.experiment == 'figure1':
-        raise ValueError('--method atomic_ppo requires a registered experiment, not the figure1 PO group')
+        raise ValueError(f'--method {args.method} requires a registered experiment, not the figure1 PO group')
     test_envs = _select_variants(
         build_variation_test_env(EXPERIMENT_SPECS[args.experiment]), args.variants)
     records = _atomic_training_records(
         test_envs, agent_args=args.agent_args, sample_path_number=args.sample_path_number,
         init_state_seed=args.init_state_seed, sample_paths_seed=args.sample_paths_seed,
-        reset_init_state=args.reset_init_state, name=args.name)
+        reset_init_state=args.reset_init_state, name=args.name, method=args.method)
     write_command_file(records, args.dat)
     return records
 
@@ -1238,11 +1242,11 @@ def main(argv=None):
             if incompatible:
                 raise ValueError(f"--method alp does not support: {', '.join(incompatible)}")
             return _run_alp_train(args)
-        if args.method == 'atomic_ppo':
+        if args.method in ('atomic_ppo', 'atomic_ppo_rollout'):
             incompatible = sorted({arg.split('=', 1)[0] for arg in argv
                                    if arg.startswith('--') and arg.split('=', 1)[0] not in _ATOMIC_TRAIN_OPTIONS})
             if incompatible:
-                raise ValueError(f"--method atomic_ppo does not support: {', '.join(incompatible)}")
+                raise ValueError(f"--method {args.method} does not support: {', '.join(incompatible)}")
             return _run_atomic_train(args)
         return _run_train(args)
     if args.command == 'eval':

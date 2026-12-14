@@ -4,6 +4,7 @@ import torch
 from decision_maker import InfiniteRTAgent
 from decision_maker.network import build_policy_network, build_value_network
 from decision_maker.network.affine import AffineNetwork
+from metaheuristic_algorithm.ppo_rollout_solver import PPORolloutSolver
 from metaheuristic_algorithm.ppo_solver import PPOSolver, feasible_log_probabilities, load_network_coefficients
 
 # Streams of random numbers that one seed gives. Each is used as default_rng([seed, 0, stream]).
@@ -58,8 +59,10 @@ class AtomicActionAgent(InfiniteRTAgent):
         booking_violations = torch.cat([
             self.booked_pairs_of_actions, torch.eye(num_types, dtype=torch.float64)[:, booking_types],
             booking_slots.new_ones((1, self.end_of_period_action))])
+        # The violation counts are small integers, so their product with violations_of_actions is exact in float32,
+        # which halves the time of the product in _feasible, the most frequent operation of a training.
         self.violations_of_actions = torch.cat(
-            [booking_violations, booking_violations.new_zeros((len(booking_violations), 1))], dim=1)
+            [booking_violations, booking_violations.new_zeros((len(booking_violations), 1))], dim=1).to(torch.float32)
         # NumPy views of the tables for _feasible_state and _book_state. They share the data of the tensors.
         self.booked_days_numpy, self.booked_slots_numpy = self.booked_days.numpy(), self.booked_slots.numpy()
         self.violations_of_actions_numpy = self.violations_of_actions.numpy()
@@ -97,7 +100,7 @@ class AtomicActionAgent(InfiniteRTAgent):
         exceeded_before = torch.any(
             overtime_bookings + torch.clamp(regular_bookings - self.env.regular_capacity, min=0.0) > overtime_capacity,
             dim=1, keepdim=True)
-        violations = torch.cat([exceeded_pairs, empty_waitlist, exceeded_before], dim=1).to(states.dtype)
+        violations = torch.cat([exceeded_pairs, empty_waitlist, exceeded_before], dim=1).to(torch.float32)
         return violations @ self.violations_of_actions == 0
 
     def _feasible_state(self, state):
@@ -216,6 +219,33 @@ class AtomicActionAgent(InfiniteRTAgent):
             max_iterations=max_iterations,
             clip_parameter=clip_parameter,
             value_epochs=value_epochs,
+            policy_epochs=policy_epochs,
+            batch_size=batch_size,
+            checkpoint=checkpoint,
+            checkpoint_every=checkpoint_every,
+            state=state,
+            verbose=verbose,
+            update_threads=update_threads,
+        )
+
+    def train_rollout(self, sample_path_number, sample_path_proposal, initial_state_sampler, heldout_path_number=256,
+                      patience=16, initial_greedy_probability=0.9, workers=None, max_iterations=400,
+                      clip_parameter=0.2, policy_epochs=10, batch_size=4096, policy_learning_rate=3e-4,
+                      checkpoint=None, checkpoint_every=10, state=None, verbose=True, update_threads=None):
+        """Trains the policy network with exact rollout advantages and the acceptance test on heldout_path_number
+        held-out sample paths (PPORolloutSolver). patience: iterations without a new best held-out cost before the
+        best iterate is restored. initial_greedy_probability: the mean probability of the greedy action after the
+        random start. workers: the processes of Step 1 and of the held-out costs, None for the cores of the job.
+        Returns the state of the solver, whose policy is the best iterate."""
+        solver = PPORolloutSolver(self.policy_network, self.discount_factor, policy_learning_rate=policy_learning_rate)
+        return solver.solve(
+            self, int(sample_path_number), sample_path_proposal, initial_state_sampler,
+            heldout_path_number=heldout_path_number,
+            patience=patience,
+            initial_greedy_probability=initial_greedy_probability,
+            workers=workers,
+            max_iterations=max_iterations,
+            clip_parameter=clip_parameter,
             policy_epochs=policy_epochs,
             batch_size=batch_size,
             checkpoint=checkpoint,

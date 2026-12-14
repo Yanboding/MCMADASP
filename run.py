@@ -1146,8 +1146,9 @@ def train_atomic_policy_for_env(
     agent_args,
     job_id=None,
 ):
-    """Trains the atomic policy of one environment by PPO. The file <uid>.pkl is the saved policy, the
-    checkpoint and the log. A finished file is skipped and an unfinished one is continued."""
+    """Trains the atomic policy of one environment by PPO (agent_name atomic_ppo) or by PPO with exact rollout
+    advantages (agent_name atomic_ppo_rollout). The file <uid>.pkl is the saved policy, the checkpoint and the log.
+    A finished file is skipped and an unfinished one is continued."""
     # PyTorch is imported here so that every other record type runs without it.
     import torch
     from decision_maker.atomic_action_agent import AtomicActionAgent
@@ -1196,13 +1197,18 @@ def train_atomic_policy_for_env(
         blas_thread_limit = threadpool_limits(limits=1, user_api='blas')
     except ImportError:
         blas_thread_limit = contextlib.nullcontext()
+    initial_state_sampler = _atomic_initial_state_sampler(env_args, init_state_mode, init_state, init_state_seed)
     with blas_thread_limit:
-        state = agent.train(
-            sample_path_number=sample_path_number,
-            initial_state_sampler=_atomic_initial_state_sampler(env_args, init_state_mode, init_state, init_state_seed),
-            # The record's key of this flag is penalty.
-            is_cv_included=inner.pop('penalty', False),
-            checkpoint=checkpoint, state=saved, **inner, **solver_options)
+        if agent_args['agent_name'] == 'atomic_ppo_rollout':
+            state = agent.train_rollout(
+                sample_path_number=sample_path_number, initial_state_sampler=initial_state_sampler,
+                checkpoint=checkpoint, state=saved, **inner, **solver_options)
+        else:
+            state = agent.train(
+                sample_path_number=sample_path_number, initial_state_sampler=initial_state_sampler,
+                # The record's key of this flag is penalty.
+                is_cv_included=inner.pop('penalty', False),
+                checkpoint=checkpoint, state=saved, **inner, **solver_options)
     return {'uid': uid, 'record': record, **state}
 
 

@@ -42,6 +42,36 @@ DEFAULT_ATOMIC_PPO_AGENT_ARGS = {
 # update_threads=None, all available cores.
 OPTIONAL_ATOMIC_PPO_AGENT_ARGS = ('scenarios', 'penalty', 'arrival_expectation', 'update_threads')
 
+# Starting values of atomic policy training by PPO with exact rollout advantages (PPORolloutSolver).
+DEFAULT_ATOMIC_PPO_ROLLOUT_AGENT_ARGS = {
+    'agent_name': 'atomic_ppo_rollout',
+    'agent_args': {
+        # None is replaced by the geometric proposal with the discount factor of the environment.
+        'sample_path_length_proposal': None,
+        'policy_network_spec': {'hidden_sizes': [64, 64], 'activation': 'tanh'},
+        'heldout_path_number': 256,
+        'patience': 16,
+        'initial_greedy_probability': 0.9,
+        'max_iterations': 400,
+        'clip_parameter': 0.2,
+        'policy_epochs': 10,
+        'batch_size': 4096,
+        'policy_learning_rate': 0.0003,
+        'checkpoint_every': 10,
+        'seed': 0,
+    },
+}
+
+# Fields of the rollout training that a record holds only when --agent-args gives them. Without them the training
+# takes the cores of the job for its worker processes and for its PyTorch threads.
+OPTIONAL_ATOMIC_PPO_ROLLOUT_AGENT_ARGS = ('workers', 'update_threads')
+
+# The starting values and the optional fields of an atomic policy training, by the method of train --method.
+ATOMIC_TRAINING_AGENT_ARGS = {
+    'atomic_ppo': (DEFAULT_ATOMIC_PPO_AGENT_ARGS, OPTIONAL_ATOMIC_PPO_AGENT_ARGS),
+    'atomic_ppo_rollout': (DEFAULT_ATOMIC_PPO_ROLLOUT_AGENT_ARGS, OPTIONAL_ATOMIC_PPO_ROLLOUT_AGENT_ARGS),
+}
+
 
 class ExperimentSpec:
     def __init__(self, name, config_type, val_args, mutate=None, agent_mutate=None):
