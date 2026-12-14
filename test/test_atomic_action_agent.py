@@ -604,6 +604,53 @@ def next_period_features(agent, state, arrival):
         (np.append(regular_bookings[1:], 0), np.append(overtime_bookings[1:], 0), waitlist + np.asarray(arrival)))
 
 
+def continuation_by_hand(agent, state):
+    """The most probable atomic actions from the state to the end-of-period action: its booking actions and the
+    state before the end-of-period action."""
+    bookings = []
+    while True:
+        probabilities = action_probabilities(agent, state).numpy()
+        action = int(np.argmax(np.where(feasible_mask(agent, state).numpy(), probabilities, -1.0)))
+        if action == agent.end_of_period_action:
+            return bookings, state
+        state, _ = atomic_step(agent, state, action)
+        bookings.append(action)
+
+
+def moved_booking_action_values(agent, state, value):
+    """The action value of every booking action at the state, by hand: the atomic costs of the period when the
+    first booking of the action's type in the continuation is moved to the action's day (the action is added when
+    the continuation books none of its type), plus gamma times `value` at the first state of the next period at
+    the mean arrival. NaN where the booking action is not feasible."""
+    env = agent.env
+    num_types, end = env.num_types, agent.end_of_period_action
+    slots = np.asarray(env.booking_mapping_matrix, dtype=float)
+    waiting_costs = np.asarray(env.waiting_cost_coeffs, dtype=float).reshape(-1)
+    overtime_costs = np.asarray(env.overtime_cost_coeffs, dtype=float)
+    postponing_costs = np.asarray(env.postponing_cost_coeffs, dtype=float)
+    mean_arrival = np.asarray(env.arrival_generator.mean_by_type, dtype=float)
+    regular_bookings, overtime_bookings, waitlist = (np.asarray(part, dtype=float) for part in state)
+    bookings, _ = continuation_by_hand(agent, state)
+    actions = np.flatnonzero(feasible_mask(agent, state).numpy()[:end])
+    costs, next_features = np.full(end, np.nan), []
+    for action in actions:
+        moved = list(bookings)
+        same_type = [booking for booking in moved if booking % num_types == action % num_types]
+        if same_type:
+            moved[moved.index(same_type[0])] = action
+        else:
+            moved.append(action)
+        total = regular_bookings + slots[:, moved].sum(axis=1)
+        added_overtime = np.maximum(total - env.regular_capacity, 0.0)
+        remaining = waitlist - np.bincount([booking % num_types for booking in moved], minlength=num_types)
+        costs[action] = waiting_costs[moved].sum() + overtime_costs @ added_overtime + postponing_costs @ remaining
+        next_features.append(next_period_features(
+            agent, (total - added_overtime, overtime_bookings + added_overtime, remaining), mean_arrival))
+    if len(actions):
+        costs[actions] += env.discount_factor * value(torch.stack(next_features)).numpy()
+    return costs
+
+
 def test_fixed_scenarios_are_those_of_the_first_iteration_in_every_iteration(env):
     agent, _, simulate = make_training_solver(env, seed=7, scenarios="fixed")
     first, later = simulate(0), simulate(3)
@@ -692,32 +739,78 @@ def test_simulate_with_the_penalty_records_the_state_and_the_probability_of_ever
         np.testing.assert_array_equal(batch[key], plain[key])
 
 
-def test_action_values_of_every_atomic_action_with_the_exact_expectation(env):
-    gamma = env.discount_factor
+def test_continuation_takes_the_most_probable_atomic_actions_to_the_end_of_the_period(env):
+    agent, solver, simulate = make_training_solver(env, is_cv_included=True)
+    batch = simulate(0)
+    end_states, waiting_costs, first_bookings = agent._continuation(batch["states"])
+    assert end_states.shape == batch["states"].shape and end_states.dtype == torch.float64
+    assert first_bookings.shape == (len(batch["states"]), env.num_types)
+    waiting = np.asarray(env.waiting_cost_coeffs, dtype=float).reshape(-1)
+    booked = 0
+    for row in np.random.default_rng(1).choice(len(batch["actions"]), size=25, replace=False):
+        bookings, end_state = continuation_by_hand(agent, state_of(agent, batch, row))
+        np.testing.assert_array_equal(end_states[row].numpy(), np.concatenate(end_state))
+        assert float(waiting_costs[row]) == pytest.approx(waiting[bookings].sum())
+        # the first booking action of every type, and -1 for a type that the continuation does not book
+        expected_first = np.full(env.num_types, -1)
+        for action in reversed(bookings):
+            expected_first[action % env.num_types] = action
+        np.testing.assert_array_equal(first_bookings[row].numpy(), expected_first)
+        booked += len(bookings)
+    assert booked > 0
+
+
+def test_action_value_of_a_booking_action_is_the_period_cost_with_the_moved_booking(env):
     agent, solver, simulate = make_training_solver(env, is_cv_included=True, arrival_expectation="exact")
     batch = simulate(0)
     action_values = agent._action_values(
         batch["states"], batch["feasible"], smooth_value, np.random.default_rng(0), solver.value_network, None)
     assert action_values.shape == batch["feasible"].shape
     assert (action_values[~batch["feasible"]] == 0).all()
-    distribution = arrival_distribution(env)
-    booking_actions = 0
+    end = end_of_period(env)
+    for row in np.random.default_rng(1).choice(len(batch["actions"]), size=25, replace=False):
+        booking = batch["feasible"][row, :end].numpy()
+        expected = moved_booking_action_values(agent, state_of(agent, batch, row), smooth_value)
+        np.testing.assert_allclose(action_values[row, :end].numpy()[booking], expected[booking])
+
+
+def test_action_value_of_a_booking_action_that_the_continuation_adds(env, monkeypatch):
+    # a continuation that books nothing: the booking action is added, and the period ends after it
+    agent, solver, simulate = make_training_solver(env, is_cv_included=True)
+    batch = simulate(0)
+    monkeypatch.setattr(agent, "_continuation", lambda states: (
+        states, states.new_zeros(len(states)), torch.full((len(states), env.num_types), -1)))
+    action_values = agent._action_values(
+        batch["states"], batch["feasible"], smooth_value, np.random.default_rng(0), solver.value_network, 4)
+    mean_arrival = np.asarray(env.arrival_generator.mean_by_type, dtype=float)
+    postponing_costs = np.asarray(env.postponing_cost_coeffs, dtype=float)
+    checked = 0
     for row in np.random.default_rng(1).choice(len(batch["actions"]), size=25, replace=False):
         state = state_of(agent, batch, row)
-        for action in np.flatnonzero(batch["feasible"][row]):
+        for action in np.flatnonzero(batch["feasible"][row, :end_of_period(env)].numpy()):
             next_state, cost = atomic_step(agent, state, action)
-            if action == end_of_period(env):
-                # the atomic cost plus gamma times the expectation over the arrivals at the first state of the
-                # next period
-                expected = cost + gamma * sum(
-                    probability * smooth_value(next_period_features(agent, state, arrival)[None, :])[0]
-                    for arrival, probability in distribution.items())
-            else:
-                # the atomic cost plus the value function approximation at the next state of the period
-                expected = cost + smooth_value(state_features(agent, next_state)[None, :])[0]
-                booking_actions += 1
-            assert float(action_values[row, action]) == pytest.approx(float(expected))
-    assert booking_actions > 0
+            expected = (cost + postponing_costs @ next_state[2] + env.discount_factor
+                        * float(smooth_value(next_period_features(agent, next_state, mean_arrival)[None, :])[0]))
+            assert float(action_values[row, action]) == pytest.approx(expected)
+            checked += 1
+    assert checked > 0
+
+
+def test_action_value_of_the_end_of_period_action_with_the_exact_expectation(env):
+    gamma = env.discount_factor
+    agent, solver, simulate = make_training_solver(env, is_cv_included=True, arrival_expectation="exact")
+    batch = simulate(0)
+    action_values = agent._action_values(
+        batch["states"], batch["feasible"], smooth_value, np.random.default_rng(0), solver.value_network, None)
+    distribution = arrival_distribution(env)
+    for row in np.random.default_rng(1).choice(len(batch["actions"]), size=25, replace=False):
+        state = state_of(agent, batch, row)
+        _, cost = atomic_step(agent, state, end_of_period(env))
+        # the atomic cost plus gamma times the expectation over the arrivals at the first state of the next period
+        expected = cost + gamma * sum(
+            probability * smooth_value(next_period_features(agent, state, arrival)[None, :])[0]
+            for arrival, probability in distribution.items())
+        assert float(action_values[row, end_of_period(env)]) == pytest.approx(float(expected))
 
 
 def test_action_value_of_the_end_of_period_action_with_sampled_arrival_vectors(env, monkeypatch):
@@ -1096,14 +1189,6 @@ def test_feasible_mask_equals_the_mask_over_every_day_and_atomic_action(config_t
     np.testing.assert_array_equal(found.numpy(), expected)
 
 
-def dense_booking_action_values(agent, value, states, feasible):
-    action_values = np.zeros((len(states), agent.end_of_period_action))
-    rows, actions = np.nonzero(feasible.numpy()[:, :agent.end_of_period_action])
-    next_states, costs = agent._book(states[rows], torch.from_numpy(actions))
-    action_values[rows, actions] = (costs + value(next_states / agent.feature_scale)).numpy()
-    return action_values
-
-
 def agent_with_value_network(config_type, network_of):
     env = get_config_by_type(config_type).env
     agent = make_agent(env)
@@ -1124,33 +1209,16 @@ def standardized_value(network, evaluated_rows):
 
 
 @pytest.mark.parametrize("config_type", ["toy64", "ejor"])
-def test_affine_booking_action_values_are_the_values_at_the_next_states_from_one_row_per_state(config_type):
-    agent, network, batch = agent_with_value_network(
-        config_type, lambda env, agent: AffineNetwork(len(agent.feature_scale), np.random.default_rng(3)))
-    evaluated_rows = []
-    value = standardized_value(network, evaluated_rows)
-    end = agent.end_of_period_action
-    expected = dense_booking_action_values(agent, value, batch["states"], batch["feasible"])
-    evaluated_rows.clear()
-    found = agent._action_values(batch["states"], batch["feasible"], value, np.random.default_rng(0), network, 4)
-    assert found.dtype == torch.float64
-    found = found[:, :end].numpy()
-    booking = batch["feasible"][:, :end].numpy()
-    assert booking.sum() > len(booking)
-    np.testing.assert_array_less(
-        np.abs(found - expected)[booking], 1e-12 * np.abs(expected)[booking])
-    assert (found[~booking] == 0).all()
-    states, features = len(booking), len(agent.feature_scale)
-    assert sum(evaluated_rows) <= 2 * states + end + features + 1
-
-
-@pytest.mark.parametrize("config_type", ["toy64", "ejor"])
-def test_booking_action_values_without_a_closed_form_are_those_at_the_built_next_states(config_type):
+def test_booking_action_values_on_capacity_states_are_the_values_by_hand(config_type):
     agent, network, batch = agent_with_value_network(
         config_type, lambda env, agent: build_value_network(env, VALUE_NETWORK_SPEC, np.random.default_rng(3)))
     value = standardized_value(network, [])
     end = agent.end_of_period_action
     found = agent._action_values(batch["states"], batch["feasible"], value, np.random.default_rng(0), network, 4)
     assert found.dtype == torch.float64
-    np.testing.assert_array_equal(
-        found[:, :end].numpy(), dense_booking_action_values(agent, value, batch["states"], batch["feasible"]))
+    booking = batch["feasible"][:, :end].numpy()
+    assert booking.sum() > len(booking)
+    assert (found[:, :end].numpy()[~booking] == 0).all()
+    for row in np.random.default_rng(1).choice(len(booking), size=80, replace=False):
+        expected = moved_booking_action_values(agent, split_state(agent.env, batch["states"][row]), value)
+        np.testing.assert_allclose(found[row, :end].numpy()[booking[row]], expected[booking[row]], rtol=1e-12)

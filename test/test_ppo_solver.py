@@ -395,20 +395,22 @@ def test_saved_state_holds_the_state_of_the_generator():
 def test_martingale_cv_on_a_path_of_two_periods():
     # scenario 0: period 1 with the rows 0, 1, 2 and period 2 with the rows 3, 4. scenario 1: one row.
     mean_action_values = np.array([50.0, 40.0, 30.0, 20.0, 10.0, 7.0])
+    selected_action_values = np.array([44.0, 33.0, 30.0, 17.0, 10.0, 7.0])
     costs = np.array([3.0, 5.0, 7.0, 11.0, 13.0, 2.0])
     values = np.array([45.0, 38.0, 25.0, 22.0, 9.0, 6.0])
+    end_of_period = np.array([False, False, True, False, True, True])
     weights = np.array([1.0, 1.0, 1.0, 1.1, 1.1, 1.0])
     scenarios = np.array([0, 0, 0, 0, 0, 1])
     expected = np.array([
-        50 - 3 - 38,  # booking action: the value function approximation at the next state of the period
-        40 - 5 - 25,
-        30 - 7 - 1.1 * 22,  # end-of-period action, and the sample path continues
-        20 - 11 - 9,
+        50 - 3 - (44 - 3),  # booking action: the action value of the selected action minus its atomic cost
+        40 - 5 - (33 - 5),
+        30 - 7 - 1.1 * 22,  # end-of-period action, and the sample path continues: the value function approximation
+        20 - 11 - (17 - 11),  # at the first state of the next period
         10 - 13,  # end-of-period action, and the sample path terminates
         7 - 2,
     ])
-    found = martingale_cv(
-        *(torch.as_tensor(array) for array in (mean_action_values, costs, values, weights, scenarios)))
+    found = martingale_cv(*(torch.as_tensor(array) for array in (
+        mean_action_values, selected_action_values, costs, values, end_of_period, weights, scenarios)))
     assert found.dtype == torch.float64
     np.testing.assert_allclose(found.numpy(), expected)
 
@@ -418,14 +420,20 @@ def test_penalized_policy_path_cost_is_the_value_plus_the_mean_advantage_estimat
     rows_per_period = [[2, 1, 3], [1], [4, 2], [1, 1, 1, 2]]
     scenarios = np.concatenate([np.full(sum(periods), scenario) for scenario, periods in enumerate(rows_per_period)])
     periods = np.concatenate([np.repeat(np.arange(1, len(periods) + 1), periods) for periods in rows_per_period])
+    # the last row of every period ends it
+    end_of_period = np.concatenate([np.arange(1, rows + 1) == rows for periods in rows_per_period for rows in periods])
     weights = 1.1 ** (periods - 1.0)
     rows = len(scenarios)
     costs, values = rng.uniform(0, 10, size=rows), rng.uniform(20, 60, size=rows)
     mean_action_values = values + rng.normal(0, 5, size=rows)
-    scenarios, weights, costs, values, mean_action_values = (
-        torch.as_tensor(array) for array in (scenarios, weights, costs, values, mean_action_values))
+    # the action value of a selected booking action is its atomic cost plus the value at the next state
+    selected_action_values = costs + np.append(values[1:], 0.0)
+    scenarios, end_of_period, weights, costs, values, mean_action_values, selected_action_values = (
+        torch.as_tensor(array) for array in (
+            scenarios, end_of_period, weights, costs, values, mean_action_values, selected_action_values))
     penalized = cost_to_go(
-        costs + martingale_cv(mean_action_values, costs, values, weights, scenarios), weights, scenarios)
+        costs + martingale_cv(mean_action_values, selected_action_values, costs, values, end_of_period, weights,
+                              scenarios), weights, scenarios)
     np.testing.assert_allclose(penalized, values + cost_to_go(mean_action_values - values, weights, scenarios))
     # without the martingale control variate it is the policy-path cost
     assert not np.allclose(penalized, cost_to_go(costs, weights, scenarios))
@@ -535,15 +543,16 @@ def test_penalty_generated_by_the_value_function_of_the_policy_removes_the_noise
     batch = problem.batches[0]
     states, actions = batch["features"][:, 0].numpy(), batch["actions"].numpy()
     assert {0.0, 1.0} == set(states) and {0, 1} == set(actions[states == 0])
-    # Step 2 fits the penalized policy-path costs, and the second part of the advantage estimate of Step 3 is the
-    # penalized policy-path cost minus the value function approximation of Step 1
+    # Step 2 fits the penalized policy-path costs at the first states of the periods, here the rows at state 0
     penalized_costs = problem.fitted[0]
     first_parts, second_parts = (part.numpy() for part in problem.advantages[0])
     value_function = np.where(states == 0, value_at_0, 2.0)
-    np.testing.assert_allclose(penalized_costs - second_parts, value_function)
+    assert len(penalized_costs) == (states == 0).sum()
     # the policy-path cost depends on the selected actions, and the penalized policy-path cost does not
     assert cost_to_go(batch["costs"], batch["weights"], batch["scenarios"]).numpy()[states == 0].std() > 0.1
-    np.testing.assert_allclose(penalized_costs, value_function)
+    np.testing.assert_allclose(penalized_costs, value_at_0)
+    # the second part of the advantage estimate, the penalized policy-path cost minus the mean action value, vanishes
+    np.testing.assert_allclose(second_parts, 0.0, atol=1e-9)
     # the advantage estimate of Step 3 is then the action value function minus the value function
     rows = np.arange(len(states))
     estimates = first_parts[rows, actions] + second_parts
@@ -619,8 +628,8 @@ def test_first_iteration_with_the_penalty_computes_the_action_values_once_before
     mean_action_value_at_0 = booking * (1 + 4.0) + (1 - booking) * 4.0
     expected = np.where(states == 1, 2.0, np.where(actions == 0, mean_action_value_at_0 - 4.0 + 2.0,
                                                    mean_action_value_at_0))
-    # Step 2 fits the penalized policy-path costs of this Step 1
-    np.testing.assert_allclose(problem.fitted[0], expected)
+    # Step 2 fits the penalized policy-path costs of this Step 1 at the first states of the periods
+    np.testing.assert_allclose(problem.fitted[0], expected[states == 0])
     assert not np.allclose(expected, cost_to_go(batch["costs"], batch["weights"], batch["scenarios"]))
     # and the fitted value function approximation is not the initial one
     assert not np.allclose(solver.value(batch["features"]), problem.step_1[0]["values"])
@@ -646,7 +655,8 @@ def test_later_iteration_with_the_penalty_computes_the_action_values_once_before
             if last:
                 break
             later += 1
-    np.testing.assert_allclose(problem.fitted[1], expected)
+    states = batch["features"][:, 0].numpy()
+    np.testing.assert_allclose(problem.fitted[1], expected[states == 0])
     assert not np.allclose(expected, cost_to_go(batch["costs"], batch["weights"], batch["scenarios"]))
 
     first_rows = np.flatnonzero(np.append(True, batch["scenarios"][1:] != batch["scenarios"][:-1]))
@@ -657,6 +667,10 @@ def test_later_iteration_with_the_penalty_computes_the_action_values_once_before
     assert row["penalized_policy_cost_standard_error"] == pytest.approx(
         expected[first_rows].std(ddof=1) / np.sqrt(len(first_rows)))
     assert np.isfinite(row["clipped_objective"])
+    # the explained variance of the value function approximation of Step 1 at the first states of the periods
+    penalized = expected[states == 0]
+    assert row["explained_variance"] == pytest.approx(
+        1 - (penalized - values.numpy()[states == 0]).var() / penalized.var())
 
 
 def test_booking_probability_increases_with_the_penalty():
@@ -699,10 +713,40 @@ def test_step_1_gives_the_policy_path_costs_and_with_the_penalty_the_penalized_o
     for iteration, batch in enumerate(problem.batches):
         assert result["log"][iteration]["policy_cost"] == pytest.approx(policy_costs(batch).mean())
         assert "penalized_policy_cost" in result["log"][iteration]
-    # before a fit, the value function approximation is the output of the value network: the penalized policy-path
-    # cost minus the second part of the advantage estimate
-    states = problem.batches[0]["features"][:, 0].numpy()
-    np.testing.assert_allclose(problem.fitted[0] - problem.advantages[0][1].numpy(), 2.5 + 1.5 * states)
+    # the second part of the advantage estimate is the penalized policy-path cost minus the mean action value under
+    # the policy of Step 1, and Step 2 fits the penalized policy-path cost at the first states of the periods
+    batch, step_1 = problem.batches[0], problem.step_1[0]
+    states = batch["features"][:, 0].numpy()
+    mean_action_values = (batch["action_probabilities"] * step_1["action_values"]).sum(dim=1).numpy()
+    penalized_costs = problem.advantages[0][1].numpy() + mean_action_values
+    np.testing.assert_allclose(problem.fitted[0], penalized_costs[states == 0])
+
+
+def test_with_the_penalty_step_2_fits_the_first_states_of_the_periods():
+    # scenario 0: state 0 books (row 0), state 1 ends the period (row 1) and state 0 ends the second period (row 2);
+    # scenario 1: state 0 ends its one period (row 3). The first states of the periods are the rows 0, 2 and 3.
+    problem, solver = two_step_solver(is_cv_included=True)
+    batch = tensors({
+        "features": [[0.0], [1.0], [0.0], [0.0]],
+        "feasible": [[True, True], [False, True], [True, True], [True, True]],
+        "actions": [0, 1, 1, 1],
+        "action_probabilities": [[0.5, 0.5], [0.0, 1.0], [0.5, 0.5], [0.5, 0.5]],
+        "costs": [1.0, 2.0, 4.0, 4.0],
+        "scenarios": [0, 0, 0, 1],
+        "weights": [1.0, 1.0, 0.9, 1.0],
+    })
+    fitted_features = []
+    fit = solver.fit_value_function
+
+    def recording_fit(features, targets, *arguments):
+        fitted_features.append(features.numpy())
+        return fit(features, targets, *arguments)
+
+    solver.fit_value_function = recording_fit
+    solve(solver, lambda iteration: (batch["features"], batch["feasible"], batch["actions"],
+                                     torch.log(batch["action_probabilities"]), batch["costs"], batch["scenarios"],
+                                     batch["weights"]), problem.action_values)
+    np.testing.assert_array_equal(fitted_features[0], [[0.0], [0.0], [0.0]])
 
 
 def test_resumed_training_with_the_penalty_equals_uninterrupted_training():

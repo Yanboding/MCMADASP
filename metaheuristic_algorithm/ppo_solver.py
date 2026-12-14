@@ -53,15 +53,17 @@ def advantage_estimates(values, costs, end_of_period, next_period_values, discou
     return costs + following_values - values
 
 
-def martingale_cv(mean_action_values, costs, values, weights, scenarios):
+def martingale_cv(mean_action_values, selected_action_values, costs, values, end_of_period, weights, scenarios):
     """Step 1 with the penalty. The martingale control variate of every row: the mean of the action value
     over the atomic actions under the policy of Step 1, minus the atomic cost of the selected action, minus
-    the value function approximation at the next row of the scenario. After the last row of a scenario
-    nothing is subtracted. After a row that ends its period, the value at the next row is multiplied by
-    the ratio of the likelihood ratio factors of the two periods.
+    the value after it. After a booking action the value after it is the action value of the selected action
+    minus its atomic cost. After the end-of-period action it is the value function approximation at the next
+    row of the scenario, the first state of the next period, multiplied by the ratio of the likelihood ratio
+    factors of the two periods. After the last row of a scenario nothing is subtracted.
     """
     following_values = torch.cat([values[1:] * weights[1:] / weights[:-1], values.new_zeros(1)])
     following_values[last_rows_of_scenarios(scenarios)] = 0.0
+    following_values = torch.where(end_of_period, following_values, selected_action_values - costs)
     return mean_action_values - costs - following_values
 
 
@@ -467,7 +469,7 @@ class PPOSolver:
         the advantage estimate of the selected action. With it, log_probabilities holds the log probabilities of
         all atomic actions, and advantages the two parts of the advantage estimate. The first is known for every
         atomic action: its action value minus the mean action value under the policy of Step 1. The second is
-        known for the selected action: the penalized policy-path cost minus the value function approximation.
+        known for the selected action: the penalized policy-path cost minus the mean action value.
         """
         if not self.is_cv_included:
             data = (features, feasible, actions, log_probabilities, advantages, weights)
@@ -504,8 +506,8 @@ class PPOSolver:
 
         ``state`` continues the training from a state that ``solve`` returned or gave to ``checkpoint``, with
         the random numbers that the training would have drawn without the interruption.
-        update_threads: the number of threads of PyTorch during the gradient steps of the policy update and
-        of the fit of the value network. None: all available cores.
+        update_threads: the number of threads of PyTorch during the action values of Step 1, the fit of the value
+        network and the gradient steps of the policy update. None: all available cores.
         """
         update_threads = available_threads() if update_threads is None else int(update_threads)
         if state is not None:
@@ -524,26 +526,32 @@ class PPOSolver:
             policy_path_costs = cost_to_go(costs, weights, scenario_index)
             if self.is_cv_included:
                 # The value function approximation is the one that Step 2 of the previous iteration fitted. In the
-                # first iteration it is the value network with its initial parameters.
+                # first iteration it is the value network with its initial parameters. Step 1 uses it at the first
+                # states of the periods only: the first row of every scenario and the row after every
+                # end-of-period action.
                 values = self.value(features)
-                action_values = agent._action_values(
-                    states, feasible, self.value, self.rng, self.value_network, arrival_sample_number)
+                end_of_period = actions == agent.end_of_period_action
+                period_starts = torch.cat([torch.tensor([True]), end_of_period[:-1]])
+                action_values = _with_update_threads(lambda: agent._action_values(
+                    states, feasible, self.value, self.rng, self.value_network, arrival_sample_number), update_threads)
                 # mul_ writes the products into the matrix of the probabilities, which saves a second matrix of
                 # that size.
                 mean_action_values = torch.exp(log_probabilities).mul_(action_values).sum(dim=1)
                 # The penalized policy-path cost of a row: the sum of the atomic cost plus the martingale control
                 # variate over the row and the later rows of its scenario, with the factors of the policy-path cost.
                 penalized_costs = cost_to_go(
-                    costs + martingale_cv(mean_action_values, costs, values, weights, scenario_index),
+                    costs + martingale_cv(mean_action_values, action_values.gather(1, actions[:, None])[:, 0], costs,
+                                          values, end_of_period, weights, scenario_index),
                     weights, scenario_index)
 
-            # Step 2. Value function approximation.
+            # Step 2. Value function approximation, with the penalty at the first states of the periods.
             targets = penalized_costs if self.is_cv_included else policy_path_costs
-            value_fit = self.fit_value_function(features, targets, value_epochs, batch_size, update_threads)
+            rows = period_starts if self.is_cv_included else slice(None)
+            value_fit = self.fit_value_function(features[rows], targets[rows], value_epochs, batch_size, update_threads)
 
             # Step 3. Policy update.
             if self.is_cv_included:
-                advantages = (action_values - mean_action_values[:, None], penalized_costs - values)
+                advantages = (action_values - mean_action_values[:, None], penalized_costs - mean_action_values)
             else:
                 advantages = self.estimate_advantages(agent, states, features, actions, costs, arrival_sample_number)
             objective = self.update_policy(
@@ -561,6 +569,11 @@ class PPOSolver:
                 # The penalized policy-path cost at the first state of every scenario.
                 row['penalized_policy_cost'], row['penalized_policy_cost_standard_error'] = (
                     mean_and_standard_error(penalized_costs[first_rows]))
+                # How much of the variance of the penalized policy-path cost at the first states of the periods the
+                # value function approximation of Step 1 explains; at most 1, and below 0 it adds variance.
+                variance = torch.var(targets[rows])
+                row['explained_variance'] = float(
+                    1.0 - torch.var(targets[rows] - values[rows]) / variance) if variance > 0 else float('nan')
             row.update({
                 'value_fit': value_fit,
                 'clipped_objective': objective,
