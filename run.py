@@ -1146,9 +1146,10 @@ def train_atomic_policy_for_env(
     agent_args,
     job_id=None,
 ):
-    """Trains the atomic policy of one environment by PPO (agent_name atomic_ppo) or by PPO with exact rollout
-    advantages (agent_name atomic_ppo_rollout). The file <uid>.pkl is the saved policy, the checkpoint and the log.
-    A finished file is skipped and an unfinished one is continued."""
+    """Trains the atomic policy of one environment by PPO (agent_name atomic_ppo), by PPO with exact rollout
+    advantages (agent_name atomic_ppo_rollout) or by rollout policy iteration with a candidate set (agent_name
+    atomic_ppo_candidate). The file <uid>.pkl is the saved policy, the checkpoint and the log. A finished file is
+    skipped and an unfinished one is continued."""
     # PyTorch is imported here so that every other record type runs without it.
     import torch
     from decision_maker.atomic_action_agent import AtomicActionAgent
@@ -1201,6 +1202,10 @@ def train_atomic_policy_for_env(
     with blas_thread_limit:
         if agent_args['agent_name'] == 'atomic_ppo_rollout':
             state = agent.train_rollout(
+                sample_path_number=sample_path_number, initial_state_sampler=initial_state_sampler,
+                checkpoint=checkpoint, state=saved, **inner, **solver_options)
+        elif agent_args['agent_name'] == 'atomic_ppo_candidate':
+            state = agent.train_candidate(
                 sample_path_number=sample_path_number, initial_state_sampler=initial_state_sampler,
                 checkpoint=checkpoint, state=saved, **inner, **solver_options)
         else:

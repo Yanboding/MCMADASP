@@ -774,3 +774,137 @@ def test_build_policy_agent_loads_the_best_iterate_of_a_rollout_training(tmp_pat
     assert any(np.array_equal(x, valid_x) and np.array_equal(y, valid_y)
                for valid_x, valid_y in env.valid_actions(state))
     assert obj == pytest.approx(env.cost_fn(state, (x, y)))
+
+
+# ----- generate_params train --method atomic_ppo_candidate, and run.py -----
+
+CANDIDATE_AGENT_ARGS_KEYS = {'sample_path_length_proposal', 'policy_network_spec', 'sampling_interval', 'objective',
+                             'heldout_path_number', 'max_iterations', 'policy_epochs', 'batch_size',
+                             'policy_learning_rate', 'checkpoint_every', 'seed'}
+SMALL_CANDIDATE_AGENT_ARGS = {
+    'sample_path_length_proposal': {'type': 'geometric', 'discount_factor_proposal': 0.5},
+    'policy_network_spec': {'hidden_sizes': [8]},
+    'sampling_interval': 2,
+    'heldout_path_number': 4,
+    'max_iterations': 3,
+    'policy_epochs': 1,
+    'batch_size': 64,
+    'checkpoint_every': 1,
+    'workers': 1,
+}
+
+
+def candidate_commands(tmp_path, *extra, agent_args=None, dat='train.dat'):
+    argv = ['train', EXPERIMENT, '--method', 'atomic_ppo_candidate', '--dat', str(tmp_path / dat), *extra]
+    if agent_args is not None:
+        argv += ['--agent-args', json.dumps(agent_args)]
+    return cli.main(argv)
+
+
+def small_candidate_record(tmp_path, *extra, agent_args=SMALL_CANDIDATE_AGENT_ARGS):
+    record, = candidate_commands(tmp_path, '--variants', '6', '--sample-path-number', '4', *extra,
+                                 agent_args=agent_args)
+    return json.loads(json.dumps(record))
+
+
+def test_candidate_training_record_has_the_keys_and_the_starting_values_of_the_spec(tmp_path):
+    records = candidate_commands(tmp_path, agent_args={'sampling_interval': 90})
+    assert [record['mutate_val'] for record in records] == [6, 7, 8]
+    assert len({record['uid'] for record in records}) == 3
+    for record in records:
+        assert set(record) == RECORD_KEYS
+        assert record['atomic_policy_training'] is True
+        assert record['sample_path_number'] == 256
+        assert record['agent_args']['agent_name'] == 'atomic_ppo_candidate'
+        assert record['agent_args']['agent_args'] == {
+            'sample_path_length_proposal': {'type': 'geometric', 'discount_factor_proposal': 0.99},
+            'policy_network_spec': {'hidden_sizes': [64, 64], 'activation': 'tanh'},
+            'sampling_interval': 90,
+            'objective': 'expected',
+            'heldout_path_number': 256,
+            'max_iterations': 400,
+            'policy_epochs': 10,
+            'batch_size': 4096,
+            'policy_learning_rate': 0.0003,
+            'checkpoint_every': 10,
+            'seed': 0,
+        }
+    assert len((tmp_path / 'train.dat').read_text().splitlines()) == 3
+
+
+def test_candidate_record_differs_by_uid_from_the_rollout_record_and_between_objectives(tmp_path):
+    base = small_candidate_record(tmp_path)
+    assert set(base['agent_args']['agent_args']) == CANDIDATE_AGENT_ARGS_KEYS | {'workers'}
+    assert small_candidate_record(tmp_path)['uid'] == base['uid']
+    classification = small_candidate_record(
+        tmp_path, agent_args={**SMALL_CANDIDATE_AGENT_ARGS, 'objective': 'classification'})
+    assert classification['uid'] != base['uid']
+    assert small_rollout_record(tmp_path)['uid'] != base['uid']
+
+
+@pytest.mark.parametrize('overrides, message', [
+    ({'sampling_interval': None}, 'sampling_interval'),   # the record has no default: --agent-args must give it
+    ({'sampling_interval': 0}, 'sampling_interval'),
+    ({'objective': 'classifcation'}, 'objective'),
+])
+def test_candidate_agent_args_need_a_positive_sampling_interval_and_a_known_objective(tmp_path, overrides, message):
+    with pytest.raises(ValueError, match=message):
+        small_candidate_record(tmp_path, agent_args={**SMALL_CANDIDATE_AGENT_ARGS, **overrides})
+
+
+@pytest.mark.parametrize('field', ['patience', 'initial_greedy_probability', 'clip_parameter', 'value_network_spec',
+                                   'penalty'])
+def test_candidate_agent_args_reject_the_fields_of_the_other_trainings(tmp_path, field):
+    with pytest.raises(ValueError, match='unknown atomic policy training agent_args'):
+        small_candidate_record(tmp_path, agent_args={**SMALL_CANDIDATE_AGENT_ARGS, field: 1})
+
+
+def test_candidate_training_record_runs_without_gurobi_and_is_continued(tmp_path, forbid_gurobi, monkeypatch):
+    record = small_candidate_record(tmp_path)
+    (tmp_path / 'train.dat').unlink()
+    run_record(record)
+    files = [str(path.relative_to(tmp_path)) for path in tmp_path.rglob('*') if path.is_file()]
+    assert files == [f"experiments/results/{EXPERIMENT}/atomic_policy/{record['uid']}.pkl"]
+    saved = read_policy_file(tmp_path, record)
+    assert set(saved) == ROLLOUT_STATE_KEYS
+    assert json.loads(json.dumps(saved['record'])) == record
+    assert (saved['iteration'], saved['finished']) == (3, True)
+    assert [row['iteration'] for row in saved['log']] == [1, 2, 3]
+    for row in saved['log']:
+        assert np.isfinite([row['policy_cost'], row['heldout_cost'], row['objective']]).all()
+        assert row['sampled_states'] > 0 and row['candidate_pairs'] > 0
+    for name, value in saved['policy_coefficients'].items():
+        np.testing.assert_array_equal(value, saved['best_coefficients'][name])
+
+    policy_file(tmp_path, record).unlink()
+
+    class Interrupted(Exception):
+        pass
+
+    dump = run.atomic_pickle_dump
+
+    def interrupted_dump(path, payload):
+        dump(path, payload)
+        if payload['iteration'] == 2:
+            raise Interrupted
+
+    monkeypatch.setattr(run, 'atomic_pickle_dump', interrupted_dump)
+    with pytest.raises(Interrupted):
+        run_record(record)
+    monkeypatch.setattr(run, 'atomic_pickle_dump', dump)
+    run_record(record, job_id='second')
+    resumed = read_policy_file(tmp_path, record)
+    assert (resumed['iteration'], resumed['finished']) == (3, True)
+    without_seconds = lambda log: [{key: value for key, value in row.items() if key != 'seconds'} for row in log]
+    assert without_seconds(resumed['log']) == without_seconds(saved['log'])
+
+
+def test_build_policy_agent_loads_the_best_iterate_of_a_candidate_training(tmp_path, forbid_gurobi):
+    record = small_candidate_record(tmp_path, agent_args={**SMALL_CANDIDATE_AGENT_ARGS, 'objective': 'classification'})
+    run_record(record)
+    saved = read_policy_file(tmp_path, record)
+    env = get_config_by_type('infinite_custom', args=record['env_args']).env
+    agent = run.build_policy_agent(env, 'atomic_ppo', {
+        'training_experiment_name': record['experiment_name'], 'training_uid': record['uid']})
+    for name, value in saved['best_coefficients'].items():
+        np.testing.assert_array_equal(network_coefficients(agent.policy_network)[name], value)
