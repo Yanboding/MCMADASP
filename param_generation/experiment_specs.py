@@ -76,7 +76,7 @@ DEFAULT_ATOMIC_PPO_CANDIDATE_AGENT_ARGS = {
         # Every sampling_interval-th booking step of a sample path is a sampled state. No starting value: the
         # branches of an iteration grow with sample_path_number / sampling_interval, so --agent-args must give it.
         'sampling_interval': None,
-        # The objective of the policy update: 'expected' or 'classification'.
+        # The objective of the policy update: 'expected', 'classification', 'pairwise' or 'hinge'.
         'objective': 'expected',
         'heldout_path_number': 256,
         'max_iterations': 400,

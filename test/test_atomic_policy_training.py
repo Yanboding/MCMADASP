@@ -838,7 +838,9 @@ def test_candidate_record_differs_by_uid_from_the_rollout_record_and_between_obj
     assert small_candidate_record(tmp_path)['uid'] == base['uid']
     classification = small_candidate_record(
         tmp_path, agent_args={**SMALL_CANDIDATE_AGENT_ARGS, 'objective': 'classification'})
-    assert classification['uid'] != base['uid']
+    pairwise = small_candidate_record(tmp_path, agent_args={**SMALL_CANDIDATE_AGENT_ARGS, 'objective': 'pairwise'})
+    hinge = small_candidate_record(tmp_path, agent_args={**SMALL_CANDIDATE_AGENT_ARGS, 'objective': 'hinge'})
+    assert len({base['uid'], classification['uid'], pairwise['uid'], hinge['uid']}) == 4
     assert small_rollout_record(tmp_path)['uid'] != base['uid']
 
 
@@ -899,8 +901,9 @@ def test_candidate_training_record_runs_without_gurobi_and_is_continued(tmp_path
     assert without_seconds(resumed['log']) == without_seconds(saved['log'])
 
 
-def test_build_policy_agent_loads_the_best_iterate_of_a_candidate_training(tmp_path, forbid_gurobi):
-    record = small_candidate_record(tmp_path, agent_args={**SMALL_CANDIDATE_AGENT_ARGS, 'objective': 'classification'})
+@pytest.mark.parametrize('objective', ['classification', 'pairwise', 'hinge'])
+def test_build_policy_agent_loads_the_best_iterate_of_a_candidate_training(tmp_path, forbid_gurobi, objective):
+    record = small_candidate_record(tmp_path, agent_args={**SMALL_CANDIDATE_AGENT_ARGS, 'objective': objective})
     run_record(record)
     saved = read_policy_file(tmp_path, record)
     env = get_config_by_type('infinite_custom', args=record['env_args']).env

@@ -263,8 +263,8 @@ class AtomicActionAgent(InfiniteRTAgent):
                         checkpoint_every=10, state=None, verbose=True, update_threads=None):
         """Trains the policy network by rollout policy iteration with a candidate set (PPOCandidateSolver).
         sampling_interval: every sampling_interval-th booking step of a sample path is a sampled state. objective:
-        'expected' or 'classification', the objective of the policy update. The other arguments are those of
-        train_rollout. Returns the state of the solver, whose policy is the best iterate."""
+        'expected', 'classification', 'pairwise' or 'hinge', the objective of the policy update. The other arguments
+        are those of train_rollout. Returns the state of the solver, whose policy is the best iterate."""
         solver = PPOCandidateSolver(self.policy_network, self.discount_factor,
                                     policy_learning_rate=policy_learning_rate, objective=objective)
         return solver.solve(

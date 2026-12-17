@@ -102,7 +102,7 @@ def test_systematic_rows_take_every_kth_booking_row_of_a_path_from_a_random_star
     assert len({tuple(row.tolist()) for row in draws[:50]}) > 1
 
 
-def test_candidate_actions_are_the_other_feasible_days_of_the_same_type(env):
+def test_candidate_actions_are_the_other_feasible_days_of_the_same_type_and_the_end_of_period_action(env):
     agent = make_agent(env)
     rows, _ = greedy_rows_of(agent, 6, seed=11)
     booking = rows['actions'] != agent.end_of_period_action
@@ -113,10 +113,9 @@ def test_candidate_actions_are_the_other_feasible_days_of_the_same_type(env):
     for row in range(len(actions)):
         action = int(actions[row])
         expected = [a for a in range(end)
-                    if a % num_types == action % num_types and a != action and bool(feasible[row, a])]
+                    if a % num_types == action % num_types and a != action and bool(feasible[row, a])] + [end]
         assert torch.nonzero(candidates[row])[:, 0].tolist() == expected
-    assert int(candidates.sum()) > 0
-    assert not bool(candidates[:, end].any())
+    assert int(candidates[:, :end].sum()) > 0
 
 
 # ----- Step 1: the exact rollout advantages of the candidates -----
@@ -124,18 +123,31 @@ def test_candidate_actions_are_the_other_feasible_days_of_the_same_type(env):
 def reference_candidate_advantages(agent, rows, scenarios, sampled, candidates):
     """The exact rollout advantage of every candidate with one full greedy branch from the state after the
     candidate action to the end of the sample path: the cost of the candidate action and of the greedy continuation
-    after it, minus the cost of the greedy action and of the path after it, in the units of the row's period."""
+    after it, minus the cost of the greedy action and of the path after it, in the units of the row's period. The
+    end-of-period action pays the postponing cost of the waitlist, and its branch starts at the first state of the
+    next period, or ends with the path in its last period."""
+    lengths, arrivals, _ = scenarios
+    end, horizon = agent.end_of_period_action, agent.env.planning_horizon
     cumulative = torch.cumsum(rows['weights'] * rows['costs'], 0)
     advantages = torch.zeros(candidates.shape, dtype=torch.float64)
     for i, k in enumerate(sampled.tolist()):
         omega, t = int(rows['scenario'][k]), int(rows['period'][k])
         last = int(torch.nonzero(rows['scenario'] == omega)[-1])
         path_after = float(cumulative[last] - cumulative[k])
+        state = rows['states'][k]
         for a in torch.nonzero(candidates[i])[:, 0].tolist():
-            booked, cost = agent._book(rows['states'][k][None, :], torch.tensor([a]))
-            branch = greedy_cost_one_path(agent, booked[0], omega, t, scenarios)
-            advantages[i, a] = (float(cost[0]) - float(rows['costs'][k])
-                                + (branch - path_after) / float(rows['weights'][k]))
+            if a == end:
+                cost = float(state[2 * horizon:] @ agent.postponing_costs)
+                branch = 0.0
+                if t < int(lengths[omega]):
+                    first = rollout.next_period_first_states(agent, state[None, :], torch.tensor([omega]),
+                                                             torch.tensor([t]), arrivals)[0]
+                    branch = greedy_cost_one_path(agent, first, omega, t + 1, scenarios)
+            else:
+                booked, booking_cost = agent._book(state[None, :], torch.tensor([a]))
+                cost = float(booking_cost[0])
+                branch = greedy_cost_one_path(agent, booked[0], omega, t, scenarios)
+            advantages[i, a] = cost - float(rows['costs'][k]) + (branch - path_after) / float(rows['weights'][k])
     advantages[advantages.abs() < ROUNDOFF] = 0.0
     return advantages
 
@@ -151,6 +163,10 @@ def test_candidate_advantages_equal_the_reference_with_one_full_greedy_branch_pe
     torch.testing.assert_close(advantages, expected, rtol=1e-9, atol=1e-9)
     assert torch.equal(advantages[~candidates], torch.zeros(int((~candidates).sum()), dtype=torch.float64))
     assert bool((advantages < 0).any()) and bool((advantages > 0).any())
+    end, lengths = agent.end_of_period_action, scenarios[0]
+    assert bool((advantages[:, end] != 0).any())
+    in_last_period = rows['period'][sampled] == lengths[rows['scenario'][sampled]]
+    assert bool(in_last_period.any()) and bool((~in_last_period).any()), 'both kinds of end-of-period branch'
 
 
 def test_step_1_does_not_depend_on_the_number_of_worker_processes(env, monkeypatch):
@@ -210,6 +226,39 @@ def classification_objective(network, features, feasible, actions, weights, cand
     return (weights[violated] * -lowest[violated] * -log_probabilities.gather(1, target[violated, None])[:, 0]).sum()
 
 
+def pairwise_objective(network, features, feasible, actions, weights, candidates, advantages):
+    """Over every pair of actions of the candidate set and the greedy action, taken once, the difference of their
+    advantages times the difference of their scores clipped to [-1, 1], summed over the rows with their weights."""
+    choice = candidates.clone()
+    choice[torch.arange(len(actions)), actions] = True
+    scores = network(features)
+    total = scores.new_zeros(())
+    for row in range(len(actions)):
+        members = torch.nonzero(choice[row])[:, 0].tolist()
+        for i, a in enumerate(members):
+            for b in members[i + 1:]:
+                gap = (scores[row, a] - scores[row, b]).clamp(-1, 1)
+                total = total + weights[row] * (advantages[row, a] - advantages[row, b]) * gap
+    return total
+
+
+def hinge_objective(network, features, feasible, actions, weights, candidates, advantages):
+    """Toward the target, the candidate with the lowest advantage when it is below 0 and else the greedy action: over
+    the feasible actions, the advantage of the action minus that of the target (0 outside the candidate set) times
+    max(0, 1 - (score of the target - score of the action)), summed over the rows with their weights."""
+    scores = network(features)
+    total = scores.new_zeros(())
+    for row in range(len(actions)):
+        target = int(actions[row])
+        for a in torch.nonzero(candidates[row])[:, 0].tolist():
+            if advantages[row, a] < advantages[row, target]:
+                target = a
+        for a in torch.nonzero(feasible[row])[:, 0].tolist():
+            margin = (1 - (scores[row, target] - scores[row, a])).clamp(min=0)
+            total = total + weights[row] * (advantages[row, a] - advantages[row, target]) * margin
+    return total
+
+
 def update_with_all_rows(solver, objective, inputs, policy_epochs, batch_size):
     def value(rows):
         return objective(solver.policy_network, *(tensor[rows] for tensor in inputs))
@@ -225,7 +274,9 @@ def update_with_all_rows(solver, objective, inputs, policy_epochs, batch_size):
 
 
 @pytest.mark.parametrize('objective, reference', [('expected', expected_objective),
-                                                  ('classification', classification_objective)])
+                                                  ('classification', classification_objective),
+                                                  ('pairwise', pairwise_objective),
+                                                  ('hinge', hinge_objective)])
 def test_policy_update_equals_the_update_with_the_hand_written_objective_on_all_rows(env, objective, reference):
     agent = make_agent(env)
     inputs = update_inputs(agent)
@@ -259,15 +310,19 @@ def test_expected_objective_renormalizes_the_probabilities_over_the_candidates_a
                                                             candidates, advantages)) / len(features))
 
 
-@pytest.mark.parametrize('objective', ['expected', 'classification'])
+@pytest.mark.parametrize('objective', ['expected', 'classification', 'pairwise', 'hinge'])
 def test_policy_update_evaluates_the_network_only_on_the_rows_that_contribute(env, objective):
     agent = make_agent(env)
     inputs = update_inputs(agent)
     candidates, advantages = inputs[4], inputs[5]
     if objective == 'expected':
         contributing = int(candidates.any(dim=1).sum())
-    else:
+    elif objective == 'classification':
         contributing = int((advantages.min(dim=1).values < 0).sum())
+        assert contributing < len(advantages)
+    else:   # a row whose candidates all have the advantage 0 adds 0
+        advantages[::3] = 0.0
+        contributing = int((advantages != 0).any(dim=1).sum())
         assert contributing < len(advantages)
     assert contributing > 0
     solver = PPOCandidateSolver(agent.policy_network, agent.discount_factor, objective=objective)
@@ -278,8 +333,95 @@ def test_policy_update_evaluates_the_network_only_on_the_rows_that_contribute(en
     assert sum(evaluated) == 3 * contributing
 
 
-def test_the_objective_must_be_expected_or_classification(env):
+def test_pairwise_objective_is_linear_in_the_advantages(env):
     agent = make_agent(env)
+    features, feasible, actions, weights, candidates, advantages = update_inputs(agent)
+    solver = PPOCandidateSolver(agent.policy_network, agent.discount_factor, objective='pairwise')
+    noise = torch.from_numpy(np.random.default_rng(4).normal(0, 50, advantages.shape)) * candidates
+
+    def value(of):
+        return solver.policy_update(features, feasible, actions, weights, candidates, of, policy_epochs=0,
+                                    batch_size=64, update_threads=1)
+
+    assert value(advantages + noise) == pytest.approx(value(advantages) + value(noise), rel=1e-9)
+    assert value(3 * advantages) == pytest.approx(3 * value(advantages), rel=1e-9)
+
+
+def first_candidate_row(inputs):
+    """The first sampled state with a candidate: its row, its greedy action, its first candidate and a feasible
+    action that is neither."""
+    _, feasible, actions, _, candidates, _ = inputs
+    row = int(torch.nonzero(candidates.any(dim=1))[0, 0])
+    greedy, first = int(actions[row]), int(torch.nonzero(candidates[row])[0, 0])
+    other = next(a for a in torch.nonzero(feasible[row])[:, 0].tolist() if a not in (greedy, first))
+    return row, greedy, first, other
+
+
+def bias_change(agent, objective, inputs, row, candidate_action, advantage, scores):
+    """Three epochs of the policy update on the state of row alone, whose only candidate is candidate_action with
+    the given advantage, for a linear network whose weights start at 0, so that its biases are its scores there
+    (scores: a dict by action, 0 for the other actions). Returns the change of the biases."""
+    features, feasible, actions, weights, candidates, _ = inputs
+    only = torch.zeros_like(candidates[row:row + 1])
+    only[0, candidate_action] = True
+    network = torch.nn.Linear(features.shape[1], feasible.shape[1], dtype=features.dtype)
+    with torch.no_grad():
+        network.weight.zero_()
+        network.bias.zero_()
+        for action, score in scores.items():
+            network.bias[action] = score
+    solver = PPOCandidateSolver(network, agent.discount_factor, objective=objective)
+    solver.rng = np.random.default_rng(3)
+    start = network.bias.detach().clone()
+    solver.policy_update(features[row:row + 1], feasible[row:row + 1], actions[row:row + 1], weights[row:row + 1],
+                         only, torch.where(only, advantage, 0.0).to(torch.float64), policy_epochs=3, batch_size=64,
+                         update_threads=1)
+    return network.bias.detach() - start
+
+
+@pytest.mark.parametrize('lead, moves', [(1.5, False), (0.5, True)])
+def test_pairwise_objective_stops_pushing_once_the_better_action_leads_by_one(env, lead, moves):
+    """One state whose only candidate costs less than the greedy action: the scores move while the candidate leads
+    the greedy action by less than 1, and stay once it leads by 1 or more."""
+    agent = make_agent(env)
+    inputs = update_inputs(agent)
+    row, greedy, better, _ = first_candidate_row(inputs)
+    change = bias_change(agent, 'pairwise', inputs, row, better, -10.0, {greedy: 2.0, better: 2.0 + lead})
+    if moves:
+        assert change[better] > 0 > change[greedy]
+    else:
+        assert torch.equal(change, torch.zeros_like(change))
+
+
+@pytest.mark.parametrize('lead, moves', [(1.5, False), (0.5, True)])
+def test_hinge_objective_stops_pushing_once_the_target_leads_every_feasible_action_by_one(env, lead, moves):
+    """One state whose only candidate costs less than the greedy action, so the candidate is the target: the scores
+    move while the target leads the greedy action and a feasible action outside the candidate set by less than 1,
+    and stay once it leads every feasible action by 1 or more."""
+    agent = make_agent(env)
+    inputs = update_inputs(agent)
+    row, greedy, better, other = first_candidate_row(inputs)
+    change = bias_change(agent, 'hinge', inputs, row, better, -10.0, {greedy: 2.0, other: 2.0, better: 2.0 + lead})
+    if moves:
+        assert change[better] > 0 and change[greedy] < 0 and change[other] < 0
+    else:
+        assert torch.equal(change, torch.zeros_like(change))
+
+
+def test_hinge_objective_keeps_the_greedy_action_ahead_when_no_candidate_costs_less(env):
+    """One state whose only candidate costs more than the greedy action, so the greedy action is the target: the
+    candidate, less than 1 behind it, is pushed down; the actions outside the candidate set add nothing."""
+    agent = make_agent(env)
+    inputs = update_inputs(agent)
+    row, greedy, worse, other = first_candidate_row(inputs)
+    change = bias_change(agent, 'hinge', inputs, row, worse, 10.0, {greedy: 2.0, other: 2.0, worse: 1.5})
+    assert change[greedy] > 0 > change[worse]
+    assert change[other] == 0
+
+
+def test_the_objective_must_be_one_of_the_objectives(env):
+    agent = make_agent(env)
+    assert candidate.OBJECTIVES == ('expected', 'classification', 'pairwise', 'hinge')
     with pytest.raises(ValueError, match='objective'):
         PPOCandidateSolver(agent.policy_network, agent.discount_factor, objective='clipped')
 

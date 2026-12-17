@@ -3,18 +3,25 @@
 An iteration draws new sample paths and walks them with the greedy policy, the most probable atomic action in every
 state (Step 1). Systematic sampling takes every k-th booking step of a path from a random start, so every booking
 step of the paths is a sampled state with probability 1 / k. The candidate set of a sampled state holds the booking
-actions of the type that the greedy policy books there, on every other feasible day. Every candidate gets its exact
-rollout advantage: the cost of the candidate action and of the greedy continuation after it minus the cost of the
-greedy action and of the path after it, both on the arrivals of the path. The continuation is followed until it
-reaches a first state of a period that the path or another continuation of the same path has already visited, from
-where the costs are equal, or until the path ends. Step 2 moves the policy network toward the candidates with a
-lower cost. The expected objective sums, over the sampled states, the advantages of the candidates weighted by their
-probabilities under the new policy, renormalized over the candidate set and the greedy action; the classification
-objective is the cross entropy toward the candidate with the lowest advantage, weighted by the magnitude of that
-advantage, at the states where it is below 0. Step 3 is the acceptance test of PPORolloutSolver on the held-out paths
-with its step rule: a rejected update is proposed again from the same states with half the step until one is
-accepted, an accepted one doubles the step up to its start value. The random start is the network as built, and the
-policy of a finished training is the iterate with the lowest held-out cost.
+actions of the type that the greedy policy books there, on every other feasible day, and the end-of-period action.
+Every candidate gets its exact rollout advantage: the cost of the candidate action and of the greedy continuation
+after it minus the cost of the greedy action and of the path after it, both on the arrivals of the path. The
+continuation is followed until it reaches a first state of a period that the path or another continuation of the
+same path has already visited, from where the costs are equal, or until the path ends. Step 2 moves the policy
+network toward the candidates with a lower cost. The expected objective sums, over the sampled states, the advantages
+of the candidates weighted by their probabilities under the new policy, renormalized over the candidate set and the
+greedy action; the classification objective is the cross entropy toward the candidate with the lowest advantage,
+weighted by the magnitude of that advantage, at the states where it is below 0; the pairwise objective sums, over
+every pair of actions of the candidate set and the greedy action, the difference of their advantages times the
+difference of their scores clipped to [-1, 1]; the hinge objective sums, over the feasible actions, the advantage of
+the action minus that of the target times max(0, 1 - (score of the target - score of the action)), where the target
+is the candidate with the lowest advantage when it is below 0 and else the greedy action, and an action outside the
+candidate set has the advantage 0. The pairwise objective is linear in the advantages, so the noise of single sample
+paths averages out over the states. Both stop moving an action once the action with the lower advantage leads it by 1
+in score, so the probabilities do not sharpen further. Step 3 is the acceptance test of PPORolloutSolver on
+the held-out paths with its step rule: a rejected update is proposed again from the same states with half the step
+until one is accepted, an accepted one doubles the step up to its start value. The random start is the network as
+built, and the policy of a finished training is the iterate with the lowest held-out cost.
 
 The sample paths of Step 1 are computed in chunks of CHUNK_PATHS paths by the worker processes of PPORolloutSolver.
 """
@@ -31,7 +38,7 @@ from metaheuristic_algorithm.ppo_rollout_solver import PPORolloutSolver
 from metaheuristic_algorithm.ppo_solver import (available_threads, feasible_log_probabilities,
                                                 load_network_coefficients, network_coefficients)
 
-OBJECTIVES = ('expected', 'classification')
+OBJECTIVES = ('expected', 'classification', 'pairwise', 'hinge')
 
 
 # ----- Step 1: the greedy sample paths, the sampled states and their candidate sets -----
@@ -87,11 +94,11 @@ def systematic_rows(scenario, booking, interval, rng):
 
 def candidate_actions(agent, feasible, actions):
     """The candidate set of every row, whose action is a booking action: the feasible booking actions of the type
-    of the row's action on the other days. (rows, N * I + 1) bool."""
+    of the row's action on the other days, and the end-of-period action. (rows, N * I + 1) bool."""
     num_types, end = agent.env.num_types, agent.end_of_period_action
     same_type = (torch.arange(end) % num_types)[None, :] == (actions % num_types)[:, None]
-    candidates = torch.zeros_like(feasible)
-    candidates[:, :end] = feasible[:, :end] & same_type
+    candidates = feasible.clone()
+    candidates[:, :end] &= same_type
     candidates[torch.arange(len(actions)), actions] = False
     return candidates
 
@@ -107,7 +114,7 @@ def candidate_advantages(agent, rows, sampled, candidates, scenarios):
     the shape of candidates and 0 outside the candidate sets, the number of branches, the number of branches that
     merged into a visited first state, and the rounds (periods) of every branch."""
     lengths, arrivals, factors = scenarios
-    end = agent.end_of_period_action
+    end, horizon = agent.end_of_period_action, agent.env.planning_horizon
     states, actions, costs, weights = rows['states'], rows['actions'], rows['costs'], rows['weights']
     scenario, period = rows['scenario'], rows['period']
     advantages = torch.zeros(candidates.shape, dtype=torch.float64)
@@ -124,12 +131,18 @@ def candidate_advantages(agent, rows, sampled, candidates, scenarios):
     last_of_row = last_rows[torch.cumsum(new_scenario.to(torch.int64), 0) - 1]
 
     # The branches: the state after the candidate action, the cost of that action and the period of the branch. A
-    # booking action does not end the period, so no branch starts at a first state of a period.
+    # booking action keeps the period. The end-of-period action pays the postponing cost of the waitlist and starts
+    # its branch at the first state of the next period, or ends the branch with the path in its last period.
     k = sampled[branch_row]
-    state, candidate_cost = agent._book(states[k], branch_action)
+    ends = branch_action == end
+    state, candidate_cost = agent._book(states[k], torch.where(ends, 0, branch_action))
+    candidate_cost = torch.where(ends, states[k][:, 2 * horizon:] @ agent.postponing_costs, candidate_cost)
     omega, branch_period, tau = scenario[k], period[k].clone(), lengths[scenario[k]]
-    at_start = torch.zeros(branches, dtype=torch.bool)
-    done = torch.zeros(branches, dtype=torch.bool)
+    at_start = ends & (branch_period < tau)
+    state[at_start] = rollout.next_period_first_states(agent, states[k][at_start], omega[at_start],
+                                                       branch_period[at_start], arrivals)
+    branch_period[at_start] += 1
+    done = ends & ~at_start
     partial = torch.zeros(branches, dtype=torch.float64)   # the weighted cost of every branch so far
     rounds = torch.zeros(branches, dtype=torch.int64)
     # The first states of periods that a trajectory of the path visited: (path, period, keys) -> the trajectory,
@@ -229,8 +242,8 @@ class PPOCandidateSolver(PPORolloutSolver):
     policy is trained.
 
     ``policy_network`` maps the features of a state to one score per atomic action, and the softmax of the scores
-    over the feasible atomic actions gives the action probabilities. ``objective`` is 'expected' or
-    'classification', the objective of Step 2 (see the module). The caller builds the network, and ``solve``
+    over the feasible atomic actions gives the action probabilities. ``objective`` is 'expected', 'classification',
+    'pairwise' or 'hinge', the objective of Step 2 (see the module). The caller builds the network, and ``solve``
     updates it.
     """
 
@@ -300,9 +313,15 @@ class PPOCandidateSolver(PPORolloutSolver):
         objective of a state is its weight times the sum over its candidates of the advantage times the probability
         of the candidate under the network, renormalized over the candidate set and the greedy action. The
         classification objective of a state is its weight times the magnitude of the lowest advantage times minus
-        the log probability of that candidate under the network, when the lowest advantage is below 0. The states
-        that add nothing (no candidate; no candidate below 0) do not go through the network. Returns the objective
-        per sampled state after the update."""
+        the log probability of that candidate under the network, when the lowest advantage is below 0. The pairwise
+        objective of a state is its weight times the sum, over every pair of actions of the candidate set and the
+        greedy action taken once, of the difference of their advantages times the difference of their scores (the
+        difference of their log probabilities) clipped to [-1, 1]. The hinge objective of a state is its weight times
+        the sum, over the feasible actions, of the advantage of the action minus that of the target times
+        max(0, 1 - (score of the target - score of the action)); the target is the candidate with the lowest
+        advantage when it is below 0, else the greedy action, and an action outside the candidate set has the
+        advantage 0. The states that add nothing (no candidate; no candidate below 0; every advantage 0) do not go
+        through the network. Returns the objective per sampled state after the update."""
         if self.objective == 'expected':
             choice = candidates.clone()
             choice[torch.arange(len(actions)), actions] = True
@@ -311,13 +330,42 @@ class PPOCandidateSolver(PPORolloutSolver):
             def objective(rows):
                 probabilities = torch.exp(feasible_log_probabilities(self.policy_network(features[rows]), choice[rows]))
                 return (weights[rows] * (probabilities * advantages[rows]).sum(dim=1)).sum()
-        else:
+        elif self.objective == 'classification':
             lowest, target = advantages.min(dim=1)
             contributing = lowest < 0
 
             def objective(rows):
                 log_probabilities = feasible_log_probabilities(self.policy_network(features[rows]), feasible[rows])
                 return (weights[rows] * -lowest[rows] * -log_probabilities.gather(1, target[rows, None])[:, 0]).sum()
+        elif self.objective == 'pairwise':
+            # The actions of the candidate set and the greedy action of every state, first in the columns of members
+            # (members_present marks them; the other columns hold actions outside the set and are masked out).
+            choice = candidates.clone()
+            choice[torch.arange(len(actions)), actions] = True
+            members = torch.argsort(choice.to(torch.int8), dim=1, descending=True, stable=True)
+            members = members[:, :int(choice.sum(dim=1).max())]
+            members_present = choice.gather(1, members)
+            members_advantages = advantages.gather(1, members)
+            contributing = (advantages != 0).any(dim=1)
+
+            def objective(rows):
+                scores = self.policy_network(features[rows]).gather(1, members[rows])
+                gaps = (scores[:, :, None] - scores[:, None, :]).clamp(-1, 1)
+                differences = members_advantages[rows, :, None] - members_advantages[rows, None, :]
+                pairs = members_present[rows, :, None] & members_present[rows, None, :]
+                return (weights[rows] * (pairs * differences * gaps).sum(dim=(1, 2))).sum() / 2
+        else:
+            # The target of every state, and the excess of every action: its advantage minus that of the target, 0 at
+            # the infeasible actions.
+            lowest, best = advantages.min(dim=1)
+            target = torch.where(lowest < 0, best, actions)
+            excess = (advantages - advantages.gather(1, target[:, None])).masked_fill(~feasible, 0.0)
+            contributing = (advantages != 0).any(dim=1)
+
+            def objective(rows):
+                scores = self.policy_network(features[rows])
+                margins = (1 - (scores.gather(1, target[rows, None]) - scores)).clamp(min=0)
+                return (weights[rows] * (excess[rows] * margins).sum(dim=1)).sum()
 
         threads = torch.get_num_threads()
         torch.set_num_threads(update_threads)
