@@ -8,6 +8,8 @@
 - 本地论文：`/Users/yanboding/Desktop/Dynamic-Advance-Scheduling`。
 - SSH：`ssh nibi.sharcnet.ca`，用户名 `dingyanb`。
 - 服务器代码：`/home/dingyanb/projects/def-sarhangi/dingyanb/MCMADASP`。
+- **只能在各服务器（Nibi、Fir 等）的 `~/projects/def-sarhangi/dingyanb/MCMADASP` 目录中运行实验**（用户 2026-12-17 规定）。不得另建或使用 `MCMADASP_steprule` 之类的副本目录提交 farm。需要换代码时，先按下一条把旧 farm 下载并清理，再在 `MCMADASP` 中同步代码并提交。
+- **保持服务器环境干净**（用户 2026-12-17 规定）：实验名、目录名和文件名不加日期；每个实验只保留最新一次运行。实验跑完后，先把结果、`farm.log`、`OUTPUT/`、`STATUSES/` 下载到本地并核对文件数和校验值，再删除服务器上的这些文件和已下载的结果目录，不在服务器上保留旧的、跑完的任务。
 - MFA 默认选择 **Duo Push to Pixel 8 root**，由用户在手机上批准。按设备名称选择，不假定菜单编号永远不变。
 - 优先复用仍有效的 SSH 连接；连接失效时正常完成 MFA，不绕过认证，不在文件或聊天中记录密码、验证码或私钥。
 - 只有实际收到服务器命令输出，才能报告登录、提交或下载成功。

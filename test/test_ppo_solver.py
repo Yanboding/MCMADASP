@@ -18,6 +18,7 @@ from metaheuristic_algorithm.ppo_solver import (
     last_rows_of_scenarios,
     martingale_cv,
     mean_and_standard_error,
+    network_coefficients,
 )
 
 
@@ -327,6 +328,26 @@ def test_resumed_training_equals_uninterrupted_training():
         assert set(resumed[key]) == set(full[key])
         for name in full[key]:
             np.testing.assert_allclose(resumed[key][name], full[key][name], rtol=1e-12, atol=1e-12)
+    assert len(resumed["iteration_coefficients"]) == len(full["iteration_coefficients"]) == 4
+    for resumed_iteration, full_iteration in zip(resumed["iteration_coefficients"], full["iteration_coefficients"]):
+        for name, value in full_iteration.items():
+            np.testing.assert_allclose(resumed_iteration[name], value, rtol=1e-12, atol=1e-12)
+
+
+def test_the_coefficients_of_every_iteration_are_those_its_step_1_samples_with():
+    problem, solver = two_action_solver()
+    followed = []
+
+    def simulate(iteration):
+        followed.append(network_coefficients(solver.policy_network))
+        return problem.simulate(iteration)
+
+    result = solve(solver, simulate, end_of_period_action=2, max_iterations=3)
+    assert len(result["iteration_coefficients"]) == len(followed) == 3
+    for saved, step_1 in zip(result["iteration_coefficients"], followed):
+        assert set(saved) == set(step_1)
+        for name, value in step_1.items():
+            np.testing.assert_array_equal(saved[name], value)
 
 
 def test_checkpoint_is_called_every_checkpoint_every_iterations_and_at_the_end():
@@ -913,3 +934,14 @@ def test_the_update_runs_with_the_default_thread_count_and_restores_the_count_be
         assert torch.get_num_threads() == 2
     finally:
         torch.set_num_threads(previous)
+
+
+def test_last_rows_of_scenarios_needs_rows_sorted_by_scenario():
+    with pytest.raises(ValueError, match="sorted by scenario"):
+        last_rows_of_scenarios(torch.tensor([0, 1, 0]))
+
+
+def test_scenarios_must_be_new_or_fixed():
+    problem, solver = two_action_solver()
+    with pytest.raises(ValueError, match="scenarios must be 'new' or 'fixed'"):
+        solve(solver, problem.simulate, end_of_period_action=2, max_iterations=1, scenarios='old')

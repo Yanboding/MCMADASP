@@ -240,7 +240,7 @@ def recipe_saure_ejor_case_study(
 _ATOMIC_TRAIN_OPTIONS = ('--method', '--variants', '--name', '--dat', '--agent-args', '--sample-path-number',
                          '--init-state-seed', '--sample-paths-seed', '--reset-init-state')
 _ATOMIC_POLICY_SPEC_KEYS = ('agent_args', 'sample_path_number', 'init_state_seed', 'sample_paths_seed',
-                            'reset_init_state', 'name', 'method')
+                            'reset_init_state', 'name', 'method', 'iteration')
 
 
 def build_parser():
@@ -252,17 +252,16 @@ def build_parser():
     train = sub.add_parser(
         'train', help='ALP, PO or atomic-policy training commands (default: PO).')
     train.add_argument('experiment', choices=sorted([*EXPERIMENT_SPECS, 'figure1']))
-    train.add_argument('--method', choices=('po', 'alp', 'atomic_ppo', 'atomic_ppo_rollout', 'atomic_ppo_candidate'),
+    train.add_argument('--method', choices=('po', 'alp', 'atomic_ppo', 'atomic_ppo_candidate'),
                        default='po',
                        help='alp emits one ALP fit per variant without local training; '
                             'only --variants, --name and --dat apply in ALP mode. '
                             'atomic_ppo emits one PPO training of the atomic policy per variant, '
-                            'atomic_ppo_rollout one training by PPO with exact rollout advantages and '
                             'atomic_ppo_candidate one training by rollout policy iteration with a candidate set; '
                             'only ' + ', '.join(_ATOMIC_TRAIN_OPTIONS) + ' apply, --sample-path-number '
                             'is the number of scenarios of one iteration (default 256), and --agent-args '
-                            'overrides the starting values in DEFAULT_ATOMIC_PPO_AGENT_ARGS, '
-                            'DEFAULT_ATOMIC_PPO_ROLLOUT_AGENT_ARGS or DEFAULT_ATOMIC_PPO_CANDIDATE_AGENT_ARGS; for '
+                            'overrides the starting values in DEFAULT_ATOMIC_PPO_AGENT_ARGS '
+                            'or DEFAULT_ATOMIC_PPO_CANDIDATE_AGENT_ARGS; for '
                             'atomic_ppo it also takes the fields scenarios, penalty and arrival_expectation of the '
                             'PPO algorithm with the penalty')
     train.add_argument('--variants', default=None,
@@ -456,8 +455,8 @@ def build_parser():
             help='JSON file, or inline JSON object, mapping each atomic policy id of --policies (an id that '
                  f'starts with {ATOMIC_POLICY_PREFIX}) to the options of its training command: '
                  + ', '.join(_ATOMIC_POLICY_SPEC_KEYS) + '. agent_args, sample_path_number, init_state_seed, '
-                 'sample_paths_seed, reset_init_state and name are the values given to train --method atomic_ppo, '
-                 'atomic_ppo_rollout or atomic_ppo_candidate (the option method, default atomic_ppo), so that the '
+                 'sample_paths_seed, reset_init_state and name are the values given to train --method atomic_ppo '
+                 'or atomic_ppo_candidate (the option method, default atomic_ppo), so that the '
                  'policy is the training '
                  'with the same uid. An id without an entry uses the default '
                  'training command')
@@ -870,8 +869,10 @@ def _atomic_policy_options(args, policy_ids):
 def _atomic_policies(variant_env, atomic_policy_options):
     policies = []
     for policy_id, options in atomic_policy_options.items():
+        options = dict(options)
+        iteration = options.pop('iteration', None)
         training_record, = _atomic_training_records(variant_env, **options)
-        policies.append(build_atomic_policy(training_record, policy_id))
+        policies.append(build_atomic_policy(training_record, policy_id, iteration))
     return policies
 
 
@@ -1246,7 +1247,7 @@ def main(argv=None):
             if incompatible:
                 raise ValueError(f"--method alp does not support: {', '.join(incompatible)}")
             return _run_alp_train(args)
-        if args.method in ('atomic_ppo', 'atomic_ppo_rollout', 'atomic_ppo_candidate'):
+        if args.method in ('atomic_ppo', 'atomic_ppo_candidate'):
             incompatible = sorted({arg.split('=', 1)[0] for arg in argv
                                    if arg.startswith('--') and arg.split('=', 1)[0] not in _ATOMIC_TRAIN_OPTIONS})
             if incompatible:

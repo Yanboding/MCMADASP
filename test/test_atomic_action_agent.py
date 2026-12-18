@@ -566,7 +566,7 @@ def scenario_data(agent, batch):
     data = []
     for scenario in np.unique(batch["scenarios"]):
         index = np.flatnonzero(batch["scenarios"] == scenario)
-        ends = index[batch["end_of_period"][index]][:-1]
+        ends = index[np.asarray(batch["end_of_period"])[index]][:-1]
         arrivals = states[ends + 1, first_waitlist_entry:] - states[ends, first_waitlist_entry:]
         data.append((states[index[0]], periods_of(batch)[index[-1]], arrivals))
     return data
@@ -644,6 +644,16 @@ def test_fixed_scenarios_are_drawn_once_in_a_training(env):
     assert state["finished"] and [row["iteration"] for row in state["log"]] == [1, 2, 3]
     assert len(calls) == 1
 
+
+
+def test_training_rejects_unknown_scenarios_before_drawing_a_sample_path(env):
+    settings = training_settings(env, sample_path_number=4, scenarios="old")
+    proposal = settings["sample_path_proposal"]
+    calls = []
+    proposal.sample_paths = lambda **arguments: calls.append(arguments)
+    with pytest.raises(ValueError, match="scenarios must be 'new' or 'fixed'"):
+        make_agent(env).train(**settings, max_iterations=1, verbose=False)
+    assert calls == []
 
 def test_exact_arrival_expectation_takes_every_arrival_vector_with_its_probability(env):
     agent, solver, simulate = make_training_solver(env, arrival_expectation="exact")
@@ -796,10 +806,9 @@ def test_training_with_the_penalty_computes_the_action_values_once_per_iteration
     assert any(not np.array_equal(before[name], after[name]) for name in before)
 
 
-@pytest.mark.parametrize("field, value", [("scenarios", "resampled"), ("arrival_expectation", "mean")])
-def test_agent_rejects_an_unknown_value_of_a_field(env, field, value):
-    with pytest.raises(ValueError, match=field):
-        make_training_solver(env, **{field: value})
+def test_agent_rejects_an_unknown_arrival_expectation(env):
+    with pytest.raises(ValueError, match="arrival_expectation"):
+        make_training_solver(env, arrival_expectation="mean")
 
 
 QUADRATIC_VALUE_NETWORK_SPEC = {"hidden_sizes": [8], "activation": "tanh", "structure": "quadratic_in_w"}

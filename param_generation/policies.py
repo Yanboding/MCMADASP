@@ -25,10 +25,11 @@ def build_penalty_policy(base_agent_args, policy_id, solver_name, penalty_coeffi
     return policy
 
 
-def build_atomic_policy(training_record, policy_id='atomic_ppo'):
-    """Policy spec of the atomic policy that the training record trains. run.py loads its file by uid."""
+def build_atomic_policy(training_record, policy_id='atomic_ppo', iteration=None):
     agent_args = {
         'training_experiment_name': training_record['experiment_name'],
         'training_uid': training_record['uid'],
     }
+    if iteration is not None:
+        agent_args['iteration'] = int(iteration)
     return {'policy_id': policy_id, 'agent_name': 'atomic_ppo', 'agent_args': agent_args}

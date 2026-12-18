@@ -537,7 +537,7 @@ def _deep_merge(target, updates):
 
 def atomic_policy_training_agent_args(env_args, overrides=None, method='atomic_ppo'):
     """The agent_args of an atomic policy training record of the method (atomic_ppo: PPO with a value function
-    approximation, atomic_ppo_rollout: PPO with exact rollout advantages, atomic_ppo_candidate: rollout policy
+    approximation, atomic_ppo_candidate: rollout policy
     iteration with a candidate set): the starting values, with the given overrides of the inner agent_args merged
     in. An optional field of the method is in the record only when the overrides give it."""
     defaults, optional = ATOMIC_TRAINING_AGENT_ARGS[method]
@@ -554,13 +554,10 @@ def atomic_policy_training_agent_args(env_args, overrides=None, method='atomic_p
     if 'value_network_spec' in inner:
         check_value_network_spec(inner['value_network_spec'])
     if method == 'atomic_ppo_candidate':
-        from metaheuristic_algorithm.ppo_candidate_solver import OBJECTIVES   # here: generating needs no torch
         if not isinstance(inner['sampling_interval'], int) or inner['sampling_interval'] < 1:
             raise ValueError("atomic_ppo_candidate needs sampling_interval in --agent-args, a positive integer: every "
                              "sampling_interval-th booking step of a sample path is a sampled state, so the branches "
                              "of an iteration grow with sample_path_number / sampling_interval.")
-        if inner['objective'] not in OBJECTIVES:
-            raise ValueError(f"objective must be one of {OBJECTIVES}, got {inner['objective']!r}.")
     if inner['sample_path_length_proposal'] is None:
         inner['sample_path_length_proposal'] = {
             'type': 'geometric', 'discount_factor_proposal': env_args['discount_factor']}
@@ -577,8 +574,8 @@ def generate_atomic_policy_training_env(
     agent_args=None,
     method='atomic_ppo',
 ):
-    """Emit run.py records that train the atomic policy of every environment by PPO (method atomic_ppo), by PPO
-    with exact rollout advantages (method atomic_ppo_rollout) or by rollout policy iteration with a candidate set
+    """Emit run.py records that train the atomic policy of every environment by PPO (method atomic_ppo) or by
+    rollout policy iteration with a candidate set
     (method atomic_ppo_candidate). The record keeps the structure and the uid of the penalty-training record.
     sample_path_number is the number of scenarios of one iteration, and agent_args overrides the starting values of
     the training."""

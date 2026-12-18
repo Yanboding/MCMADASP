@@ -20,7 +20,7 @@ from experiments.experiment_config import get_config_by_type
 from importance_sampling import build_proposal
 from importance_sampling.sample_path import SamplePath
 from utils import iter_to_tuple, get_uid, safe_open, RunningStats, encode, decode, get_solution_value, acquire_grb_env, read_lines_with_pattern
-from decision_maker import MyopicAgent, ALPRowGenerationAgent, ApproxQAgent
+from decision_maker import MyopicAgent, ALPRowGenerationAgent, ALPGreedyAgent, ApproxQAgent
 from decision_maker.approximate_q_agent import dispose_agent_models
 from policy_evaluator import PolicyEvaluator
 from generating_function import AbsorptionALPPenaltyFunction, AbsorptionLinearPenaltyFunction, LinearPenaltyFunction
@@ -190,6 +190,8 @@ def build_policy_agent(env, agent_name, agent_args, grb_env=None, grb_sub_envs=N
         return MyopicAgent(env, discount_factor=env.discount_factor, grb_env=grb_env, **runtime_agent_args)
     if agent_name == 'row_gen_alp':
         return ALPRowGenerationAgent(env, discount_factor=env.discount_factor, grb_env=grb_env, **runtime_agent_args)
+    if agent_name == 'alp_greedy':
+        return ALPGreedyAgent(env, discount_factor=env.discount_factor, grb_env=grb_env, **runtime_agent_args)
     if agent_name == 'atomic_ppo':
         return build_atomic_policy_agent(env, **runtime_agent_args)
     raise ValueError(f"Unsupported policy: {agent_name}")
@@ -199,7 +201,7 @@ def _atomic_policy_file(experiment_name, uid):
     return os.path.join('experiments', 'results', experiment_name, 'atomic_policy', f'{uid}.pkl')
 
 
-def build_atomic_policy_agent(env, training_experiment_name, training_uid):
+def build_atomic_policy_agent(env, training_experiment_name, training_uid, iteration=None):
     # PyTorch is imported here so that every other policy runs without it.
     import torch
     from decision_maker.atomic_action_agent import AtomicActionAgent
@@ -208,15 +210,23 @@ def build_atomic_policy_agent(env, training_experiment_name, training_uid):
     saved = load_pickle_if_exists(path)
     if saved is None:
         raise FileNotFoundError(f"No trained atomic policy at {path}")
-    if not saved.get('finished'):
+    if iteration is not None:
+        saved_iterations = len(saved['iteration_coefficients'])
+        if not 1 <= iteration <= saved_iterations:
+            raise ValueError(f"The atomic policy training at {path} saved the policies of iterations 1 to "
+                             f"{saved_iterations}, not of iteration {iteration}")
+        policy_coefficients = saved['iteration_coefficients'][iteration - 1]
+    elif not saved.get('finished'):
         raise ValueError(
             f"The atomic policy training at {path} is not finished: it stopped after iteration {saved.get('iteration')}")
+    else:
+        policy_coefficients = saved['policy_coefficients']
     training_agent_args = saved['record']['agent_args']['agent_args']
     return AtomicActionAgent(
         env,
         discount_factor=env.discount_factor,
         policy_network_spec=training_agent_args['policy_network_spec'],
-        policy_coefficients=saved['policy_coefficients'],
+        policy_coefficients=policy_coefficients,
     )
 
 
@@ -1146,9 +1156,8 @@ def train_atomic_policy_for_env(
     agent_args,
     job_id=None,
 ):
-    """Trains the atomic policy of one environment by PPO (agent_name atomic_ppo), by PPO with exact rollout
-    advantages (agent_name atomic_ppo_rollout) or by rollout policy iteration with a candidate set (agent_name
-    atomic_ppo_candidate). The file <uid>.pkl is the saved policy, the checkpoint and the log. A finished file is
+    """Trains the atomic policy of one environment by PPO (agent_name atomic_ppo) or by rollout policy iteration
+    with a candidate set (agent_name atomic_ppo_candidate). The file <uid>.pkl is the saved policy, the checkpoint and the log. A finished file is
     skipped and an unfinished one is continued."""
     # PyTorch is imported here so that every other record type runs without it.
     import torch
@@ -1200,20 +1209,18 @@ def train_atomic_policy_for_env(
         blas_thread_limit = contextlib.nullcontext()
     initial_state_sampler = _atomic_initial_state_sampler(env_args, init_state_mode, init_state, init_state_seed)
     with blas_thread_limit:
-        if agent_args['agent_name'] == 'atomic_ppo_rollout':
-            state = agent.train_rollout(
-                sample_path_number=sample_path_number, initial_state_sampler=initial_state_sampler,
-                checkpoint=checkpoint, state=saved, **inner, **solver_options)
-        elif agent_args['agent_name'] == 'atomic_ppo_candidate':
+        if agent_args['agent_name'] == 'atomic_ppo_candidate':
             state = agent.train_candidate(
                 sample_path_number=sample_path_number, initial_state_sampler=initial_state_sampler,
                 checkpoint=checkpoint, state=saved, **inner, **solver_options)
-        else:
+        elif agent_args['agent_name'] == 'atomic_ppo':
             state = agent.train(
                 sample_path_number=sample_path_number, initial_state_sampler=initial_state_sampler,
                 # The record's key of this flag is penalty.
                 is_cv_included=inner.pop('penalty', False),
                 checkpoint=checkpoint, state=saved, **inner, **solver_options)
+        else:
+            raise ValueError(f"agent_name must be atomic_ppo or atomic_ppo_candidate, got {agent_args['agent_name']!r}")
     return {'uid': uid, 'record': record, **state}
 
 
@@ -1242,14 +1249,6 @@ def main(argv=None):
         raise ValueError('Params must be a record or a nonempty list of records.')
     if any('run_type' in p for p in params):
         raise ValueError('Use ordinary train records with init_state_mode; run_type is unsupported.')
-    # Dynamically allocate a pool of Gurobi tokens (envs) for the subproblems.
-    # A Gurobi env is NOT thread-safe for concurrent optimization, so the
-    # minimum number of tokens needed equals the number of subproblems solved
-    # concurrently, i.e. the number of available CPUs. Subproblems are then
-    # partitioned across this pool and the ones sharing an env are solved
-    # sequentially (see SubproblemWorker grouping in the Benders solver), so we
-    # only hold `min(sample_path_number, num_cpus)` tokens instead of one per
-    # subproblem.
     def _sample_path_number_for_param(param):
         for spec in param.get('policy_specs', []) or []:
             n = spec.get('agent_args', {}).get('sample_path_number', 0)
