@@ -267,6 +267,35 @@ def test_candidate_advantages_equal_the_reference_with_one_full_greedy_branch_pe
     assert bool(in_last_period.any()) and bool((~in_last_period).any()), 'both kinds of end-of-period branch'
 
 
+def test_step_1_samples_the_steps_that_end_the_period_while_a_booking_is_feasible(env):
+    agent = make_agent(env)
+    end = agent.end_of_period_action
+    rows, scenarios = greedy_rows_of(agent, 12, seed=7, discount_factor_proposal=0.95)
+    booking = rows['actions'] != end
+    early = ~booking & rows['feasible'][:, :end].any(dim=1)
+    uniform = candidate.systematic_rows(rows['scenario'], booking, 2, np.random.default_rng(7))
+    assert 0 < int(early.sum()) <= int(uniform.sum()), 'fewer early-ending rows than sampled booking rows'
+    sampled = candidate.sampled_rows(agent, rows, 2, np.random.default_rng(7))
+    assert torch.equal(sampled, uniform | early)
+
+    taken = torch.nonzero(sampled & early)[:, 0]
+    candidates = candidate.candidate_actions(agent, rows['feasible'][taken], rows['actions'][taken])
+    assert torch.equal(candidates[:, :end], rows['feasible'][taken][:, :end]) and not bool(candidates[:, end].any())
+    advantages = candidate.candidate_advantages(agent, rows, taken, candidates, scenarios)[0]
+    torch.testing.assert_close(advantages, reference_candidate_advantages(agent, rows, scenarios, taken, candidates),
+                               rtol=1e-9, atol=1e-9)
+
+    few = candidate.systematic_rows(rows['scenario'], booking, 40, np.random.default_rng(7))
+    assert 0 < int(few.sum()) < int(early.sum()), 'more early-ending rows than sampled booking rows'
+    capped = candidate.sampled_rows(agent, rows, 40, np.random.default_rng(7))
+    every = -(-int(early.sum()) // int(few.sum()))
+    kept = torch.nonzero(capped & early)[:, 0]
+    assert torch.equal(capped & booking, few)
+    assert len(kept) <= int(few.sum())
+    positions = torch.searchsorted(torch.nonzero(early)[:, 0], kept)
+    assert bool((positions[1:] - positions[:-1] == every).all()) and int(positions[0]) < every
+
+
 def test_step_1_does_not_depend_on_the_number_of_worker_processes(env, monkeypatch):
     monkeypatch.setattr(candidate, 'CHUNK_PATHS', 3)
     results = []
@@ -294,7 +323,8 @@ def test_step_1_does_not_depend_on_the_number_of_worker_processes(env, monkeypat
     assert info['sampled_states'] == len(states) == len(advantages) > 0
     assert info['candidate_pairs'] == int(candidates.sum()) > 0
     assert info['improving_states'] == int((advantages.min(dim=1).values < 0).sum())
-    assert bool((actions != agent.end_of_period_action).all())
+    ends = actions == agent.end_of_period_action
+    assert bool(feasible[ends][:, :agent.end_of_period_action].any(dim=1).all())
     assert 0 < info['sampled_states'] < info['visited_pairs']
 
 
@@ -306,8 +336,7 @@ def test_step_1_gives_the_compared_periods_of_every_sampled_state(env):
     result = candidate._candidate_task((network_coefficients(agent.policy_network), initial_states,
                                         tuple(array.numpy() for array in scenarios), 5, 2))
     rows = candidate.greedy_rows(agent, initial_states, scenarios)
-    booking = rows['actions'] != agent.end_of_period_action
-    sampled = candidate.systematic_rows(rows['scenario'], booking, 2, np.random.default_rng(5))
+    sampled = candidate.sampled_rows(agent, rows, 2, np.random.default_rng(5))
     expected = [int(scenarios[0][omega]) - int(period) + 1
                 for omega, period in zip(rows['scenario'][sampled], rows['period'][sampled])]
     assert result['compared_periods'].tolist() == expected
@@ -767,8 +796,8 @@ def test_an_iteration_without_a_sampled_state_stops_the_training(env):
 
 def test_resumed_training_equals_uninterrupted_training(env):
     saved = []
-    training = settings(env, sample_path_number=16, heldout_path_number=16, max_iterations=6,
-                        max_iterations_without_update=3, policy_epochs=20)
+    training = settings(env, sample_path_number=32, heldout_path_number=16, max_iterations=6,
+                        max_iterations_without_update=3, policy_epochs=10)
     uninterrupted = make_agent(env).train_candidate(**training, checkpoint=saved.append)
     accepted = [row['accepted'] for row in uninterrupted['log']]
     assert [state['finished'] for state in saved] == [False] * (len(saved) - 1) + [True]

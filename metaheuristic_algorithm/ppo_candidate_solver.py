@@ -126,6 +126,20 @@ def systematic_rows(scenario, booking, interval, rng):
     return booking & (rank >= 0) & (rank % interval == 0)
 
 
+def sampled_rows(agent, rows, interval, rng):
+    """The rows of the sampled states: every interval-th booking row of a path, and the rows where the greedy policy
+    ends the period although a booking action is feasible. When these are more than the sampled booking rows, every
+    m-th of them from a random start, with the smallest m that leaves at most as many."""
+    end = agent.end_of_period_action
+    booking = rows['actions'] != end
+    sampled = systematic_rows(rows['scenario'], booking, interval, rng)
+    early = torch.nonzero(~booking & rows['feasible'][:, :end].any(dim=1))[:, 0]
+    count = int(sampled.sum())
+    every = max(1, -(-len(early) // max(1, count)))
+    sampled[early[int(rng.integers(every))::every][:count]] = True
+    return sampled
+
+
 def candidate_actions(agent, feasible, actions):
     candidates = feasible.clone()
     candidates[torch.arange(len(actions)), actions] = False
@@ -243,8 +257,7 @@ def _candidate_task(arguments):
     load_network_coefficients(agent.policy_network, coefficients)
     scenarios = tuple(map(torch.from_numpy, scenarios))
     rows = greedy_rows(agent, initial_states, scenarios)
-    booking = rows['actions'] != agent.end_of_period_action
-    sampled = torch.nonzero(systematic_rows(rows['scenario'], booking, interval, np.random.default_rng(seed)))[:, 0]
+    sampled = torch.nonzero(sampled_rows(agent, rows, interval, np.random.default_rng(seed)))[:, 0]
     candidates = candidate_actions(agent, rows['feasible'][sampled], rows['actions'][sampled])
     advantages, branches, coupled, _ = candidate_advantages(agent, rows, sampled, candidates, scenarios)
     compared_periods = scenarios[0][rows['scenario'][sampled]] - rows['period'][sampled] + 1
