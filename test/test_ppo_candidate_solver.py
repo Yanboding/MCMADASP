@@ -1,6 +1,7 @@
 """PPOCandidateSolver: rollout policy iteration with a candidate set of atomic actions at sampled states of the
 greedy policy's sample paths, on the toy64 instance with a small policy network."""
 import copy
+import itertools
 import os
 import sys
 from types import SimpleNamespace
@@ -23,9 +24,9 @@ from metaheuristic_algorithm.ppo_solver import (_TRAINING_STREAM, feasible_log_p
 STATE_KEYS = {'policy_coefficients', 'iteration', 'finished', 'log', 'rng_state', 'iteration_coefficients'}
 
 LOG_KEYS = {'iteration', 'seconds', 'policy_cost', 'policy_cost_half_window', 'visited_pairs', 'sampled_states',
-            'candidate_pairs', 'improving_states', 'coupled_fraction', 'objective', 'proposals', 'step', 'accepted',
-            'changed_states', 'heldout_cost', 'heldout_change', 'heldout_half_window',
-            'evaluation_seconds', 'update_seconds', 'heldout_seconds'}
+            'candidate_pairs', 'improving_states', 'coupled_fraction', 'objective', 'epochs', 'selection_changes',
+            'step', 'accepted', 'changed_states', 'heldout_cost', 'heldout_change', 'heldout_half_window',
+            'evaluation_seconds', 'update_seconds', 'selection_seconds', 'heldout_seconds'}
 INFO_KEYS = {'policy_cost', 'policy_cost_half_window', 'visited_pairs', 'sampled_states', 'candidate_pairs',
              'improving_states', 'coupled_fraction'}
 
@@ -587,58 +588,129 @@ def test_a_proposal_is_accepted_only_when_the_upper_end_of_the_95_percent_interv
     assert torch.equal(solver.costs_on_heldout, after if accepted else torch.full((4,), 1000.0))
 
 
-def test_every_iteration_tests_on_new_held_out_paths_from_the_same_first_states(env, monkeypatch):
-    calls = []
-    monkeypatch.setattr(candidate, 'heldout_costs', decreasing_heldout_costs(rejected_calls=(2,), calls=calls))
+def recorded_heldout_costs(monkeypatch, changes):
+    """heldout_costs whose calls are recorded: 1,000 for the coefficients of the first call and for coefficients seen
+    before, and 1,000 plus the next (mean, half width) of changes for new coefficients."""
+    calls, seen, changes = [], [], iter(changes)
+
+    def costs(pool, coefficients, states, scenarios):
+        calls.append((coefficients, states, scenarios))
+        key = np.concatenate([value.ravel() for value in coefficients.values()])
+        if not any(np.array_equal(key, other) for other in seen):
+            mean, half_width = next(changes) if seen else (0.0, 0.0)
+            seen.append(key)
+            spread = half_width * len(states) ** 0.5 / 1.96 * ((len(states) - 1) / len(states)) ** 0.5
+            values = 1000.0 + mean + spread * torch.tensor([-1.0, 1.0], dtype=torch.float64).repeat(len(states) // 2)
+            costs.values.append(values)
+        return costs.values[[np.array_equal(key, other) for other in seen].index(True)]
+
+    costs.values = []
+    monkeypatch.setattr(candidate, 'heldout_costs', costs)
+    return calls
+
+
+def test_every_iteration_fits_the_policy_once(env, monkeypatch):
+    recorded_heldout_costs(monkeypatch, [(5.0, 1.0)] * 20)
+    updates, update = [], PPOCandidateSolver.policy_update
+    monkeypatch.setattr(PPOCandidateSolver, 'policy_update',
+                        lambda self, *arguments: updates.append(self.iteration) or update(self, *arguments))
     monkeypatch.setattr(candidate, 'changed_greedy_actions', lambda *arguments: 1)
-    make_agent(env).train_candidate(**settings(env, max_iterations=2))
-    assert len(calls) == 5
-    first = calls[0][0]
-    for states, _, _ in calls:
-        assert torch.equal(states, first)
-    for one, other in ((0, 1), (0, 2)):
-        assert torch.equal(calls[one][1], calls[other][1]) and torch.equal(calls[one][2], calls[other][2])
-    assert torch.equal(calls[3][1], calls[4][1]) and torch.equal(calls[3][2], calls[4][2])
-    assert not (calls[0][1].shape == calls[3][1].shape and calls[0][2].shape == calls[3][2].shape
-                and torch.equal(calls[0][1], calls[3][1]) and torch.equal(calls[0][2], calls[3][2]))
+    log = make_agent(env).train_candidate(**settings(env))['log']
+    assert updates == [1, 2, 3]
+    assert [row['accepted'] for row in log] == [0, 0, 0]
 
 
-def test_proposals_stop_when_a_proposal_changes_no_greedy_action_at_the_sampled_states(env, monkeypatch):
-    monkeypatch.setattr(candidate, 'heldout_costs', lambda pool, coefficients, states, scenarios:
-                        torch.full((len(states),), 1000.0))
-    changes = iter([3, 2, 0, 5, 0])
-    monkeypatch.setattr(candidate, 'changed_greedy_actions', lambda *arguments: next(changes))
+def shifted_update(solver, features, *arguments):
+    with torch.no_grad():
+        for parameter in solver.policy_network.parameters():
+            parameter += 1.0
+    return 0.5, 7
+
+
+def test_the_candidates_are_the_current_coefficients_plus_a_step_times_the_fitted_change(env, monkeypatch):
+    calls = recorded_heldout_costs(monkeypatch, [(-1.0, 0.5), (-2.0, 0.5), (-1.5, 0.5)])
+    monkeypatch.setattr(PPOCandidateSolver, 'policy_update', shifted_update)
+    monkeypatch.setattr(candidate, 'changed_greedy_actions', lambda *arguments: 3)
     agent = make_agent(env)
     before = network_coefficients(agent.policy_network)
-    solver = PPOCandidateSolver(agent.policy_network, env.discount_factor, policy_learning_rate=1e-3)
-    result = solver.solve(agent, **settings(env, max_iterations=2))
-    log = result['log']
-    assert [row['proposals'] for row in log] == [3, 2]
-    assert [row['accepted'] for row in log] == [0, 0]
-    assert [row['changed_states'] for row in log] == [0, 0]
+    result = agent.train_candidate(**settings(env, max_iterations=1))
+    shifts = [np.unique(np.concatenate([(coefficients[name] - before[name]).round(12).ravel() for name in before]))
+              for coefficients, _, _ in calls]
+    # the test paths under the current policy, the selection paths under it and the candidates, the test of the best
+    assert [shift.tolist() for shift in shifts] == [[0.0], [0.0], [2.0], [1.0], [0.5], [1.0]]
+    row = result['log'][0]
+    assert (row['objective'], row['epochs'], row['step'], row['changed_states'], row['accepted']) == (0.5, 7, 1.0, 3, 1)
+    assert row['selection_changes'] == pytest.approx([-1.0, -2.0, -1.5])
+    for name, value in result['policy_coefficients'].items():
+        np.testing.assert_allclose(value, before[name] + 1.0, rtol=0, atol=1e-12)
+
+
+@pytest.mark.parametrize('changes, step', [
+    ([(-930, 324), (-584, 300)], 2.0),
+    ([(694, 1031), (-1331, 871), (-1055, 736)], 1.0),
+    ([(-35, 460), (-315, 244), (-356, 237), (-168, 99)], 0.5),
+    ([(-302, 353), (-189, 224), (-279, 365)], 1.0),
+])
+def test_the_step_is_halved_while_the_upper_end_of_the_95_percent_interval_of_the_change_decreases(
+        env, monkeypatch, changes, step):
+    recorded_heldout_costs(monkeypatch, changes)
+    monkeypatch.setattr(PPOCandidateSolver, 'policy_update', shifted_update)
+    monkeypatch.setattr(candidate, 'changed_greedy_actions', lambda *arguments: 1)
+    row = make_agent(env).train_candidate(**settings(env, max_iterations=1))['log'][0]
+    assert row['selection_changes'] == pytest.approx([change for change, _ in changes])
+    assert row['step'] == step
+
+
+def test_the_search_stops_at_a_candidate_that_changes_no_greedy_action_at_the_sampled_states(env, monkeypatch):
+    calls = recorded_heldout_costs(monkeypatch, [(9.0, 1.0), (4.0, 1.0)])
+    changed = iter([5, 2, 0])
+    monkeypatch.setattr(PPOCandidateSolver, 'policy_update', shifted_update)
+    monkeypatch.setattr(candidate, 'changed_greedy_actions', lambda *arguments: next(changed))
+    agent = make_agent(env)
+    before = network_coefficients(agent.policy_network)
+    result = agent.train_candidate(**settings(env, max_iterations=1))
+    row = result['log'][0]
+    assert row['selection_changes'] == pytest.approx([9.0, 4.0])
+    # a candidate that is not cheaper on the selection paths is not tested
+    assert len(calls) == 4
+    assert (row['step'], row['changed_states'], row['accepted'], row['heldout_change']) == (0.0, 0, 0, 0.0)
     for name, value in result['policy_coefficients'].items():
         np.testing.assert_array_equal(value, before[name])
 
 
-def test_a_rejected_proposal_halves_the_step_and_every_iteration_starts_from_the_start_step(env, monkeypatch):
-    monkeypatch.setattr(candidate, 'heldout_costs', decreasing_heldout_costs(rejected_calls=(2, 3)))
+def test_every_iteration_selects_the_step_on_new_paths_and_tests_on_the_same_paths(env, monkeypatch):
+    calls = recorded_heldout_costs(monkeypatch, [(-1.0, 0.5), (0.0, 0.5), (-2.0, 0.5), (0.0, 0.5), (-3.0, 0.5),
+                                                 (0.0, 0.5)])
+    monkeypatch.setattr(PPOCandidateSolver, 'policy_update', shifted_update)
     monkeypatch.setattr(candidate, 'changed_greedy_actions', lambda *arguments: 1)
-    agent = make_agent(env)
-    solver = PPOCandidateSolver(agent.policy_network, env.discount_factor, policy_learning_rate=1e-3, policy_step=2.0)
-    log = solver.solve(agent, **settings(env, max_iterations=3))['log']
-    assert [row['proposals'] for row in log] == [3, 1, 1]
-    assert [row['step'] for row in log] == pytest.approx([0.5, 2.0, 2.0])
+    make_agent(env).train_candidate(**settings(env, max_iterations=3))
+    # the test paths under the first policy, then in every iteration four sets of selection paths and the test paths
+    assert len(calls) == 1 + 3 * 4
+    paths = [np.concatenate([array.numpy().ravel() for array in scenarios]) for _, _, scenarios in calls]
+    test, selection = [paths[0]] + paths[4::4], [paths[start:start + 3] for start in (1, 5, 9)]
+    assert all(np.array_equal(test[0], other) for other in test)
+    assert all(np.array_equal(own[0], other) for own in selection for other in own)
+    assert not any(np.array_equal(one, other) for one, other in itertools.combinations(
+        [test[0]] + [own[0] for own in selection], 2))
+    assert all(torch.equal(calls[0][1], states) for _, states, _ in calls)
 
 
-def test_an_iteration_that_keeps_the_policy_does_not_lower_the_step_of_the_next(env, monkeypatch):
-    monkeypatch.setattr(candidate, 'heldout_costs', decreasing_heldout_costs(rejected_calls=(2, 3)))
-    changes = iter([4, 3, 0, 2])
-    monkeypatch.setattr(candidate, 'changed_greedy_actions', lambda *arguments: next(changes))
-    agent = make_agent(env)
-    solver = PPOCandidateSolver(agent.policy_network, env.discount_factor, policy_learning_rate=1e-3, policy_step=2.0)
-    log = solver.solve(agent, **settings(env, max_iterations=2))['log']
-    assert [(row['proposals'], row['accepted']) for row in log] == [(3, 0), (1, 1)]
-    assert [row['step'] for row in log] == pytest.approx([0.5, 2.0])
+def test_the_states_of_the_test_paths_come_after_those_of_every_training_iteration(env):
+    blocks, sampler = [], initial_state_sampler(env)
+    make_agent(env).train_candidate(**settings(env, max_iterations=3, initial_state_sampler=lambda iteration, size: (
+        blocks.append((iteration * size, (iteration + 1) * size)) or sampler(iteration, size))))
+    test, *training = blocks
+    assert training == [(8, 16), (16, 24), (24, 32)]
+    assert test == (32, 36)
+
+
+def test_the_test_cost_decreases_at_every_update_and_only_then(env):
+    log = make_agent(env).train_candidate(**settings(env, sample_path_number=32, heldout_path_number=16,
+                                                     max_iterations=6, policy_epochs=30))['log']
+    assert 0 < sum(row['accepted'] for row in log)
+    for before, row in zip(log, log[1:]):
+        assert (row['heldout_cost'] < before['heldout_cost']) == bool(row['accepted'])
+        assert row['heldout_cost'] == pytest.approx(before['heldout_cost'] + row['accepted'] * row['heldout_change'])
 
 
 def test_the_solver_has_no_objective_but_the_least_squares_update(env):
@@ -668,7 +740,7 @@ def test_resumed_training_equals_uninterrupted_training(env):
     assert [state['finished'] for state in saved] == [False, False, False, True]
     resumed = make_agent(env).train_candidate(**settings(env, max_iterations=4, state=saved[1]))
     assert (resumed['iteration'], resumed['finished']) == (4, True)
-    timings = ('seconds', 'evaluation_seconds', 'update_seconds', 'heldout_seconds')
+    timings = ('seconds', 'evaluation_seconds', 'update_seconds', 'selection_seconds', 'heldout_seconds')
     without_seconds = lambda log: [{key: value for key, value in row.items() if key not in timings} for row in log]
     assert without_seconds(resumed['log']) == without_seconds(uninterrupted['log'])
     for name, value in uninterrupted['policy_coefficients'].items():

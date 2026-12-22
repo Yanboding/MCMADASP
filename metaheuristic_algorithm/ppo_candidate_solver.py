@@ -1,5 +1,4 @@
 import copy
-import itertools
 import multiprocessing
 import time
 
@@ -14,6 +13,7 @@ from metaheuristic_algorithm.ppo_solver import (_TRAINING_STREAM, _with_update_t
 _HELDOUT_STREAM = 2
 _STATE_KEY_SEED = 20261213
 CHUNK_PATHS = 32
+FIRST_STEP = 2.0
 ROUNDOFF = 1e-6
 _SHARED = {}
 
@@ -296,6 +296,11 @@ def heldout_costs(pool, coefficients, states, scenarios):
     return costs / factors[:, 0]
 
 
+def paired_change(costs, reference):
+    paired = costs - reference
+    return float(paired.mean()), float(1.96 * paired.std(correction=1) / len(paired) ** 0.5)
+
+
 def changed_greedy_actions(network, features, feasible, actions):
     with torch.no_grad():
         scores = network(features).masked_fill(~feasible, float('-inf'))
@@ -308,7 +313,6 @@ class PPOCandidateSolver:
         self.discount_factor = float(discount_factor)
         self.policy_learning_rate = float(policy_learning_rate)
         self.policy_step = float(policy_step)
-        self.step = self.policy_step
         self.iteration = 0
         self.log = []
         self.rng = None
@@ -382,7 +386,7 @@ class PPOCandidateSolver:
         fitted[torch.arange(len(actions)), actions] = True
         with torch.no_grad():
             target = (self.policy_network(features)
-                      - self.step * advantages / torch.where(scales > 0, scales, 1)[:, None])
+                      - self.policy_step * advantages / torch.where(scales > 0, scales, 1)[:, None])
         order = torch.from_numpy(self.rng.permutation(len(features)))
         validation, training = order[:len(order) // 2], order[len(order) // 2:]
         start = network_coefficients(self.policy_network)
@@ -414,29 +418,50 @@ class PPOCandidateSolver:
 
         return _with_update_threads(fit_and_refit, update_threads)
 
+    def step_search(self, pool, saved, features, feasible, actions, states, scenarios):
+        fitted = network_coefficients(self.policy_network)
+        costs = heldout_costs(pool, saved, states, scenarios)
+        step, lowest, changes, selected = FIRST_STEP, np.inf, [], (0.0, 0, saved)
+        while True:
+            coefficients = {name: saved[name] + step * (fitted[name] - saved[name]) for name in saved}
+            load_network_coefficients(self.policy_network, coefficients)
+            changed = changed_greedy_actions(self.policy_network, features, feasible, actions)
+            if changed == 0:
+                break
+            change, half_window = paired_change(heldout_costs(pool, coefficients, states, scenarios), costs)
+            changes.append(change)
+            if change + half_window >= lowest:
+                break
+            lowest = change + half_window
+            selected = (step, changed, coefficients) if change < 0 else (0.0, 0, saved)
+            step /= 2
+        step, changed, coefficients = selected
+        load_network_coefficients(self.policy_network, coefficients)
+        return step, changed, changes
+
     def acceptance_test(self, pool, saved, states, scenarios):
         costs = heldout_costs(pool, network_coefficients(self.policy_network), states, scenarios)
-        paired = costs - self.costs_on_heldout
-        half_window = float(1.96 * paired.std(correction=1) / len(paired) ** 0.5)
-        accepted = float(paired.mean()) + half_window < 0
+        change, half_window = paired_change(costs, self.costs_on_heldout)
+        accepted = change + half_window < 0
         if accepted:
             self.costs_on_heldout = costs
         else:
             load_network_coefficients(self.policy_network, saved)
-        return accepted, float(paired.mean()), half_window
+        return accepted, change, half_window
 
     def solve(self, agent, sample_path_number, sample_path_proposal, initial_state_sampler, sampling_interval,
               heldout_path_number=256, workers=None, max_iterations=400, policy_epochs=10, batch_size=4096,
               checkpoint=None, checkpoint_every=10, state=None, verbose=True, update_threads=None):
         update_threads = available_threads() if update_threads is None else int(update_threads)
         workers = available_threads() if workers is None else int(workers)
-        if not 2 <= heldout_path_number <= sample_path_number:
-            raise ValueError(f"heldout_path_number must be between 2 and sample_path_number, got {heldout_path_number} "
-                             f"with sample_path_number {sample_path_number}.")
+        if heldout_path_number < 2:
+            raise ValueError(f"heldout_path_number must be at least 2, got {heldout_path_number}.")
         if sampling_interval < 1:
             raise ValueError(f"sampling_interval must be at least 1, got {sampling_interval}.")
+        block_after_training = int(np.ceil((max_iterations + 1) * sample_path_number / heldout_path_number))
         heldout_states = torch.tensor(np.array([np.concatenate(first) for first in initial_state_sampler(
-            0, heldout_path_number)], dtype=float))
+            block_after_training, heldout_path_number)], dtype=float))
+        test_scenarios = heldout_paths(agent, sample_path_proposal, heldout_path_number, self.discount_factor, 0)
         share_with_workers(agent)
         pool = worker_pool(workers)
         try:
@@ -444,65 +469,56 @@ class PPOCandidateSolver:
                 self.load_state(state)
             else:
                 self.rng = np.random.default_rng([agent.seed, 0, _TRAINING_STREAM])
+            self.costs_on_heldout = heldout_costs(pool, network_coefficients(self.policy_network), heldout_states,
+                                                  test_scenarios)
             while self.iteration < max_iterations:
                 start = time.time()
                 self.iteration += 1
-                self.step = self.policy_step
                 self.iteration_coefficients.append(network_coefficients(self.policy_network))
-
                 (states, feasible, actions, weights, candidates, advantages, compared_periods,
                  info) = self.policy_evaluation(agent, sample_path_number, sample_path_proposal, initial_state_sampler,
                                                 sampling_interval, pool)
                 evaluated = time.time()
 
-                scenarios = heldout_paths(agent, sample_path_proposal, heldout_path_number, self.discount_factor,
-                                          self.iteration)
-                self.costs_on_heldout = heldout_costs(pool, network_coefficients(self.policy_network),
-                                                      heldout_states, scenarios)
-                update_seconds = heldout_seconds = 0.0
-                heldout_seconds += time.time() - evaluated
-
                 features = states / agent.feature_scale
                 saved = network_coefficients(self.policy_network)
-                for proposals in itertools.count(1):
-                    updating = time.time()
-                    objective, _ = self.policy_update(features, actions, weights, candidates, advantages,
-                                                      compared_periods, policy_epochs, batch_size,
-                                                      update_threads)
-                    update_seconds += time.time() - updating
-                    if not np.isfinite(objective):
-                        raise RuntimeError(f"The policy update of iteration {self.iteration} gave a non-finite "
-                                           "objective, so the training stops instead of proposing again.")
-                    changed = changed_greedy_actions(self.policy_network, features, feasible, actions)
-                    if changed == 0:
-                        load_network_coefficients(self.policy_network, saved)
-                        accepted, change, half_window = False, 0.0, 0.0
-                        break
-                    testing = time.time()
-                    accepted, change, half_window = self.acceptance_test(pool, saved, heldout_states, scenarios)
-                    heldout_seconds += time.time() - testing
-                    if accepted:
-                        break
-                    self.step /= 2
-                step = self.step
-                row = {'iteration': self.iteration, 'seconds': 0.0, **info, 'objective': objective,
-                       'proposals': proposals, 'step': step, 'accepted': int(accepted), 'changed_states': changed,
+                objective, epochs = self.policy_update(features, actions, weights, candidates, advantages,
+                                                       compared_periods, policy_epochs, batch_size, update_threads)
+                if not np.isfinite(objective):
+                    raise RuntimeError(f"The policy update of iteration {self.iteration} gave a non-finite objective, "
+                                       "so the training stops.")
+                updated = time.time()
+
+                scenarios = heldout_paths(agent, sample_path_proposal, heldout_path_number, self.discount_factor,
+                                          self.iteration)
+                step, changed, selection_changes = self.step_search(pool, saved, features, feasible, actions,
+                                                                    heldout_states, scenarios)
+                searched = time.time()
+
+                accepted, change, half_window = False, 0.0, 0.0
+                if step:
+                    accepted, change, half_window = self.acceptance_test(pool, saved, heldout_states, test_scenarios)
+                tested = time.time()
+                row = {'iteration': self.iteration, 'seconds': tested - start, **info, 'objective': objective,
+                       'epochs': epochs, 'selection_changes': selection_changes, 'step': step,
+                       'accepted': int(accepted), 'changed_states': changed,
                        'heldout_cost': float(self.costs_on_heldout.mean()), 'heldout_change': change,
-                       'heldout_half_window': half_window,
-                       'evaluation_seconds': evaluated - start, 'update_seconds': update_seconds,
-                       'heldout_seconds': heldout_seconds}
-                row['seconds'] = time.time() - start
+                       'heldout_half_window': half_window, 'evaluation_seconds': evaluated - start,
+                       'update_seconds': updated - evaluated, 'selection_seconds': searched - updated,
+                       'heldout_seconds': tested - searched}
                 self.log.append(row)
                 if verbose:
                     print(f"candidate iteration {row['iteration']}/{max_iterations}: policy cost "
                           f"{row['policy_cost']:.2f} +- {row['policy_cost_half_window']:.2f}, {row['visited_pairs']} "
                           f"visited pairs, {row['sampled_states']} sampled states, {row['candidate_pairs']} "
                           f"candidates, {row['improving_states']} improving states, coupled "
-                          f"{row['coupled_fraction']:.2f}, objective {objective:.4g}, step {step:.3g} "
-                          f"({proposals} proposals, {'accepted' if accepted else 'none accepted'}, {changed} changed "
-                          f"states), held-out {row['heldout_cost']:.2f} (change {change:+.2f} +- {half_window:.2f}), "
+                          f"{row['coupled_fraction']:.2f}, objective {objective:.4g} after {epochs} epochs, changes on "
+                          f"the selection paths {[round(value, 2) for value in selection_changes]}, step {step:.3g} "
+                          f"({'accepted' if accepted else 'not accepted'}, {changed} changed states), held-out "
+                          f"{row['heldout_cost']:.2f} (change {change:+.2f} +- {half_window:.2f}), "
                           f"{row['seconds']:.1f}s (Step 1 {row['evaluation_seconds']:.1f}s, update "
-                          f"{update_seconds:.1f}s, held-out {heldout_seconds:.1f}s)", flush=True)
+                          f"{row['update_seconds']:.1f}s, selection {row['selection_seconds']:.1f}s, held-out "
+                          f"{row['heldout_seconds']:.1f}s)", flush=True)
                 if checkpoint is not None and (self.iteration % checkpoint_every == 0
                                                or self.iteration >= max_iterations):
                     checkpoint(self.get_state(max_iterations))
