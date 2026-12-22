@@ -16,11 +16,13 @@ from importance_sampling import build_proposal
 from decision_maker.atomic_action_agent import AtomicActionAgent
 from decision_maker.network import build_policy_network, build_value_network
 from decision_maker.network.affine import AffineNetwork
+from decision_maker.network.atomic_cost import AtomicCostNetwork
 from decision_maker.network.mlp import MLP, every_arrival_vector
 from decision_maker.network.quadratic_in_w import QuadraticInWaitlistNetwork
 from metaheuristic_algorithm.ppo_solver import PPOSolver, _TRAINING_STREAM, _single_linear_layer, network_coefficients
 
 POLICY_NETWORK_SPEC = {"hidden_sizes": [8, 8], "activation": "tanh"}
+ATOMIC_COST_POLICY_NETWORK_SPEC = {"hidden_sizes": [8, 8], "activation": "tanh", "structure": "atomic_cost"}
 VALUE_NETWORK_SPEC = {"hidden_sizes": [8, 8], "activation": "tanh"}
 AFFINE_VALUE_NETWORK_SPEC = {"hidden_sizes": []}
 
@@ -912,6 +914,8 @@ def test_action_values_with_the_quadratic_structure_take_the_exact_expectation(e
     ("value_network_spec", {"hidden_sizes": [8], "width": 3}, "width"),
     ("value_network_spec", {"hidden_sizes": [8], "structure": "cubic_in_w"}, "structure"),
     ("policy_network_spec", {"hidden_sizes": [8], "structure": "quadratic_in_w"}, "structure"),
+    ("policy_network_spec", {"hidden_sizes": [8], "structure": "atomic_costs"}, "structure"),
+    ("value_network_spec", {"hidden_sizes": [8], "structure": "atomic_cost"}, "structure"),
 ])
 def test_agent_rejects_an_unknown_field_or_structure_of_a_network_spec(env, spec_field, spec, match):
     with pytest.raises(ValueError, match=match):
@@ -941,6 +945,57 @@ def test_affine_structure_with_hidden_layers_is_rejected(env):
 
 def test_policy_network_is_an_mlp(env):
     assert type(build_policy_network(env, POLICY_NETWORK_SPEC)) is MLP
+
+
+def test_policy_network_with_the_structure_atomic_cost_is_an_atomic_cost_network(env):
+    assert type(build_policy_network(env, ATOMIC_COST_POLICY_NETWORK_SPEC)) is AtomicCostNetwork
+
+
+def test_the_atomic_cost_network_subtracts_the_coefficient_times_the_atomic_costs_from_the_mlp_scores(env):
+    agent = make_agent(env, policy_network_spec=ATOMIC_COST_POLICY_NETWORK_SPEC)
+    network = agent.policy_network
+    with torch.no_grad():
+        network.cost_coefficient.fill_(0.7)
+    unit = float(np.asarray(env.overtime_cost_coeffs, dtype=float)[0])
+    rng = np.random.default_rng(5)
+    checked = with_overtime = 0
+    for state in [tight_state()] + [random_state(env, rng) for _ in range(40)]:
+        features = state_features(agent, state)
+        with torch.no_grad():
+            scores, mlp_scores = network(features), network.mlp(features)
+        for action in np.flatnonzero(feasible_mask(agent, state).numpy()):
+            _, cost = atomic_step(agent, state, action)
+            assert float(scores[action]) == pytest.approx(float(mlp_scores[action]) - 0.7 * cost / unit, abs=1e-9)
+            checked += 1
+            with_overtime += (action != agent.end_of_period_action
+                              and cost > np.asarray(env.waiting_cost_coeffs, dtype=float).reshape(-1)[action])
+    assert checked > 100 and with_overtime > 20
+
+
+def test_the_atomic_cost_network_starts_as_the_mlp(env):
+    network = build_policy_network(env, ATOMIC_COST_POLICY_NETWORK_SPEC, np.random.default_rng(3))
+    mlp = build_policy_network(env, POLICY_NETWORK_SPEC, np.random.default_rng(3))
+    assert float(network.cost_coefficient) == 0.0
+    rng = np.random.default_rng(5)
+    features = torch.cat([state_features(make_agent(env), random_state(env, rng))[None, :] for _ in range(20)])
+    with torch.no_grad():
+        np.testing.assert_array_equal(network(features).numpy(), mlp(features).numpy())
+
+
+def test_the_cost_coefficient_is_saved_and_loaded_with_the_policy_coefficients(env):
+    agent = make_agent(env, policy_network_spec=ATOMIC_COST_POLICY_NETWORK_SPEC)
+    with torch.no_grad():
+        agent.policy_network.cost_coefficient.fill_(0.7)
+    coefficients = network_coefficients(agent.policy_network)
+    assert float(coefficients["cost_coefficient"]) == 0.7
+    loaded = make_agent(env, policy_network_spec=ATOMIC_COST_POLICY_NETWORK_SPEC, policy_coefficients=coefficients,
+                        seed=1)
+    features = state_features(agent, tight_state())
+    with torch.no_grad():
+        np.testing.assert_array_equal(loaded.policy_network(features).numpy(), agent.policy_network(features).numpy())
+    del coefficients["cost_coefficient"]
+    with pytest.raises(ValueError, match="cost_coefficient"):
+        make_agent(env, policy_network_spec=ATOMIC_COST_POLICY_NETWORK_SPEC, policy_coefficients=coefficients)
 
 
 def next_period_states(env, number):

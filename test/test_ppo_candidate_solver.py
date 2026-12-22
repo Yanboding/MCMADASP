@@ -513,6 +513,30 @@ def test_the_weights_are_a_power_of_the_compared_periods_with_the_slope_of_the_m
     np.testing.assert_allclose(one_length.numpy(), 1.0, rtol=1e-12)
 
 
+def test_the_fit_and_the_candidates_include_the_cost_coefficient(env):
+    agent = AtomicActionAgent(env, discount_factor=env.discount_factor,
+                              policy_network_spec={'hidden_sizes': [8], 'structure': 'atomic_cost'})
+    features, feasible, actions, weights, candidates, _, compared_periods = update_inputs(agent)
+    # The advantage of a candidate is its atomic cost minus that of the greedy action, so the targets are the scores
+    # with a larger cost coefficient.
+    with torch.no_grad():
+        costs = agent.policy_network.atomic_costs(features)
+    advantages = torch.where(candidates, costs - costs.gather(1, actions[:, None]), torch.zeros_like(costs))
+    solver = PPOCandidateSolver(agent.policy_network, agent.discount_factor, policy_learning_rate=1e-3)
+    solver.rng = np.random.default_rng(3)
+    saved = network_coefficients(agent.policy_network)
+    assert float(saved['cost_coefficient']) == 0.0
+    solver.policy_update(features, actions, weights, candidates, advantages, compared_periods, policy_epochs=50,
+                         batch_size=16, update_threads=1)
+    fitted = float(agent.policy_network.cost_coefficient)
+    assert fitted > 0.0
+    candidate.share_with_workers(agent)
+    scenarios = scenarios_of(agent, 8, seed=7)
+    step, _, _ = solver.step_search(None, saved, features, feasible, actions, state_rows(
+        initial_state_sampler(env)(1, 8)), scenarios)
+    assert float(agent.policy_network.cost_coefficient) == pytest.approx(step * fitted)
+
+
 def test_least_squares_update_does_not_depend_on_the_unit_of_the_advantages(env):
     agent = make_agent(env)
     inputs = update_inputs(agent)

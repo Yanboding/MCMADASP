@@ -2,8 +2,9 @@
 record generation and the agent both check the specs, so that a field the code does not know fails
 before training instead of being ignored. Importing this package does not import PyTorch, so that the
 record generation runs without it; the build functions import the networks when they are called."""
+import numpy as np
 
-POLICY_NETWORK_FIELDS = ('hidden_sizes', 'activation')
+POLICY_NETWORK_FIELDS = ('hidden_sizes', 'activation', 'structure')
 VALUE_NETWORK_FIELDS = ('hidden_sizes', 'activation', 'structure')
 # The names of the activations and the torch.nn modules that mlp.py builds for them.
 ACTIVATIONS = {'tanh': 'Tanh', 'relu': 'ReLU'}
@@ -11,9 +12,11 @@ ACTIVATIONS = {'tanh': 'Tanh', 'relu': 'ReLU'}
 # a polynomial of degree two in the waitlist entries, with coefficients given by a network of the booked
 # regular-hour and overtime slots.
 VALUE_NETWORK_STRUCTURES = ('affine', 'quadratic_in_w')
+# atomic_cost: the scores of an MLP minus a coefficient times the atomic costs of the atomic actions.
+POLICY_NETWORK_STRUCTURES = ('atomic_cost',)
 
 
-def check_network_spec(spec, fields, name):
+def check_network_spec(spec, fields, structures, name):
     unknown = sorted(set(spec or {}) - set(fields))
     if unknown:
         raise ValueError(f"{name} has unknown fields {unknown}; use {list(fields)}")
@@ -21,16 +24,16 @@ def check_network_spec(spec, fields, name):
     if activation is not None and activation not in ACTIVATIONS:
         raise ValueError(f"{name} has the unknown activation {activation!r}; use {list(ACTIVATIONS)}")
     structure = (spec or {}).get('structure')
-    if structure is not None and structure not in VALUE_NETWORK_STRUCTURES:
-        raise ValueError(f"{name} has the unknown structure {structure!r}; use {list(VALUE_NETWORK_STRUCTURES)}")
+    if structure is not None and structure not in structures:
+        raise ValueError(f"{name} has the unknown structure {structure!r}; use {list(structures)}")
 
 
 def check_policy_network_spec(spec):
-    check_network_spec(spec, POLICY_NETWORK_FIELDS, 'policy_network_spec')
+    check_network_spec(spec, POLICY_NETWORK_FIELDS, POLICY_NETWORK_STRUCTURES, 'policy_network_spec')
 
 
 def check_value_network_spec(spec):
-    check_network_spec(spec, VALUE_NETWORK_FIELDS, 'value_network_spec')
+    check_network_spec(spec, VALUE_NETWORK_FIELDS, VALUE_NETWORK_STRUCTURES, 'value_network_spec')
     spec = spec or {}
     if spec.get('structure') == 'affine' and spec.get('hidden_sizes'):
         raise ValueError(f"value_network_spec with the structure 'affine' has no hidden layers; got hidden_sizes "
@@ -41,11 +44,27 @@ def state_feature_size(env):
     return 2 * env.planning_horizon + env.num_types
 
 
+def state_feature_scale(env):
+    """The scale of the features of the networks: u is divided by C_r, v by C_o, and each w_i by 3 times the
+    mean of the type-i arrivals."""
+    scale = np.concatenate([
+        np.full(env.planning_horizon, env.regular_capacity, dtype=float),
+        np.full(env.planning_horizon, env.overtime_capacity, dtype=float),
+        3.0 * np.asarray(env.arrival_generator.mean_by_type, dtype=float),
+    ])
+    scale[scale <= 0] = 1.0
+    return scale
+
+
 def build_policy_network(env, spec, rng=None):
     """Input (u, v, w). Output N * I + 1 scores: booking action (n, i) at index n * I + i, and the
-    end-of-period action at the last index."""
+    end-of-period action at the last index. With the structure atomic_cost it is an AtomicCostNetwork, and
+    otherwise an MLP."""
+    from decision_maker.network.atomic_cost import AtomicCostNetwork
     from decision_maker.network.mlp import MLP
     check_policy_network_spec(spec)
+    if (spec or {}).get('structure') == 'atomic_cost':
+        return AtomicCostNetwork(env, spec, rng)
     return MLP(state_feature_size(env), env.booking_window_size * env.num_types + 1, spec, rng)
 
 
@@ -71,10 +90,12 @@ __all__ = [
     'VALUE_NETWORK_FIELDS',
     'ACTIVATIONS',
     'VALUE_NETWORK_STRUCTURES',
+    'POLICY_NETWORK_STRUCTURES',
     'check_network_spec',
     'check_policy_network_spec',
     'check_value_network_spec',
     'state_feature_size',
+    'state_feature_scale',
     'build_policy_network',
     'build_value_network',
 ]

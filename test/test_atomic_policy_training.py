@@ -765,13 +765,15 @@ def test_candidate_training_record_runs_without_gurobi_and_is_continued(tmp_path
     run_record(record, job_id='second')
     resumed = read_policy_file(tmp_path, record)
     assert (resumed['iteration'], resumed['finished']) == (3, True)
-    timings = ('seconds', 'evaluation_seconds', 'update_seconds', 'heldout_seconds')
+    timings = ('seconds', 'evaluation_seconds', 'update_seconds', 'selection_seconds', 'heldout_seconds')
     without_seconds = lambda log: [{key: value for key, value in row.items() if key not in timings} for row in log]
     assert without_seconds(resumed['log']) == without_seconds(saved['log'])
 
 
-def test_build_policy_agent_loads_the_last_iterate_of_a_candidate_training(tmp_path, forbid_gurobi):
-    record = small_candidate_record(tmp_path)
+@pytest.mark.parametrize('structure', [{}, {'structure': 'atomic_cost'}])
+def test_build_policy_agent_loads_the_last_iterate_of_a_candidate_training(tmp_path, forbid_gurobi, structure):
+    record = small_candidate_record(tmp_path, agent_args={
+        **SMALL_CANDIDATE_AGENT_ARGS, 'policy_network_spec': {'hidden_sizes': [8], **structure}})
     run_record(record)
     saved = read_policy_file(tmp_path, record)
     env = get_config_by_type('infinite_custom', args=record['env_args']).env

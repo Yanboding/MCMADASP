@@ -2,7 +2,7 @@ import numpy as np
 import torch
 
 from decision_maker import InfiniteRTAgent
-from decision_maker.network import build_policy_network, build_value_network
+from decision_maker.network import build_policy_network, build_value_network, state_feature_scale
 from decision_maker.network.affine import AffineNetwork
 from metaheuristic_algorithm.ppo_candidate_solver import PPOCandidateSolver
 from metaheuristic_algorithm.ppo_solver import PPOSolver, feasible_log_probabilities, load_network_coefficients
@@ -68,15 +68,7 @@ class AtomicActionAgent(InfiniteRTAgent):
         self.violations_of_actions_numpy = self.violations_of_actions.numpy()
         self.booking_state_changes_numpy = self.booking_state_changes.numpy()
         self.booking_costs_numpy, self.overtime_costs_numpy = self.booking_costs.numpy(), self.overtime_costs.numpy()
-        # The features of the networks: u divided by C_r, v divided by C_o, and each w_i divided by 3 times the
-        # mean of the type-i arrivals.
-        feature_scale = torch.tensor(np.concatenate([
-            np.full(env.planning_horizon, env.regular_capacity, dtype=float),
-            np.full(env.planning_horizon, env.overtime_capacity, dtype=float),
-            3.0 * np.asarray(env.arrival_generator.mean_by_type, dtype=float),
-        ]))
-        feature_scale[feature_scale <= 0] = 1.0
-        self.feature_scale = feature_scale
+        self.feature_scale = torch.tensor(state_feature_scale(env))
 
         self.policy_network = build_policy_network(
             env, dict(policy_network_spec), np.random.default_rng([self.seed, 0, _POLICY_NETWORK_STREAM]))
