@@ -216,7 +216,7 @@ def test_candidate_actions_are_the_feasible_actions_other_than_the_greedy_action
     assert int(other_type.sum()) > 0
 
 
-# ----- Step 1: the exact rollout advantages of the candidates -----
+# ----- Step 1: the rollout advantages of the candidates -----
 
 def reference_candidate_advantages(agent, rows, scenarios, sampled, candidates):
     """The exact rollout advantage of every candidate with one full greedy branch from the state after the
@@ -267,6 +267,62 @@ def test_candidate_advantages_equal_the_reference_with_one_full_greedy_branch_pe
     assert bool(in_last_period.any()) and bool((~in_last_period).any()), 'both kinds of end-of-period branch'
 
 
+def test_arrivals_after_the_end_are_drawn_only_after_the_end_of_a_path(env):
+    agent = make_agent(env)
+    scenarios = scenarios_of(agent, 200, seed=7)
+    lengths, arrivals, _ = scenarios
+    extended = candidate.arrivals_after_the_end(agent, scenarios, 3, np.random.default_rng(5))
+    assert extended.shape == (200, arrivals.shape[1] + 3, env.num_types)
+    for path, length in enumerate(lengths.tolist()):
+        assert torch.equal(extended[path, :length - 1], arrivals[path, :length - 1])
+    drawn = torch.cat([extended[path, length - 1:] for path, length in enumerate(lengths.tolist())])
+    mean = torch.as_tensor(env.arrival_generator.mean_by_type)
+    assert bool(((drawn.mean(dim=0) - mean).abs() < 4 * drawn.std(dim=0) / len(drawn) ** 0.5).all())
+
+
+def cost_of_periods(agent, state, action, arrivals, periods):
+    """The cost of the action at the state and of the greedy policy after it to the end of the period and over the next
+    periods, period j after it with weight discount_factor ** j, plus the overtime costs of the work left after them:
+    every regular slot booked on a later day and every slot of a waiting patient whose treatments start in the next
+    period."""
+    horizon, overtime_costs = agent.env.planning_horizon, agent.env.overtime_cost_coeffs
+    if action == agent.end_of_period_action:
+        end_state, cost = state, float(state[2 * horizon:] @ agent.postponing_costs)
+    else:
+        booked, booking_cost = agent._book(state[None, :], torch.tensor([action]))
+        end_state, cost = greedy_one_state(agent, booked[0])
+        cost += float(booking_cost[0])
+    for j in range(1, periods + 1):
+        first = np.concatenate([end_state[1:horizon], [0.0], end_state[horizon + 1:2 * horizon], [0.0],
+                                end_state[2 * horizon:] + arrivals[j - 1].numpy()])
+        end_state, period_cost = greedy_one_state(agent, torch.from_numpy(first))
+        cost += agent.discount_factor ** j * period_cost
+    work_left = sum(float(end_state[day] * overtime_costs[day - 1]) for day in range(1, horizon))
+    for day, slots_of_types in enumerate(agent.env.treatment_pattern):
+        work_left += float(overtime_costs[day]) * sum(
+            float(patients * slots) for patients, slots in zip(end_state[2 * horizon:], slots_of_types))
+    return cost + agent.discount_factor ** (periods + 1) * work_left
+
+
+@pytest.mark.parametrize('periods', [0, 1, 4])
+def test_truncated_advantages_equal_the_costs_of_the_compared_periods_written_out(env, periods):
+    agent = make_agent(env)
+    rows, scenarios, sampled, candidates = sampled_candidates(agent, 12, seed=7)
+    arrivals = candidate.arrivals_after_the_end(agent, scenarios, periods, np.random.default_rng(5))
+    advantages = candidate.truncated_advantages(agent, rows, sampled, candidates, arrivals, periods)
+    expected = torch.zeros(candidates.shape, dtype=torch.float64)
+    for i, k in enumerate(sampled.tolist()):
+        omega, t = int(rows['scenario'][k]), int(rows['period'][k])
+        cost = lambda action: cost_of_periods(agent, rows['states'][k], action, arrivals[omega, t - 1:], periods)
+        greedy = cost(int(rows['actions'][k]))
+        for a in torch.nonzero(candidates[i])[:, 0].tolist():
+            expected[i, a] = cost(a) - greedy
+    expected[expected.abs() < ROUNDOFF] = 0.0
+    torch.testing.assert_close(advantages, expected, rtol=1e-9, atol=1e-6)
+    assert bool((advantages < 0).any()) and bool((advantages > 0).any())
+    assert bool((advantages[:, agent.end_of_period_action] != 0).any())
+
+
 def test_step_1_samples_the_steps_that_end_the_period_while_a_booking_is_feasible(env):
     agent = make_agent(env)
     end = agent.end_of_period_action
@@ -296,7 +352,8 @@ def test_step_1_samples_the_steps_that_end_the_period_while_a_booking_is_feasibl
     assert bool((positions[1:] - positions[:-1] == every).all()) and int(positions[0]) < every
 
 
-def test_step_1_does_not_depend_on_the_number_of_worker_processes(env, monkeypatch):
+@pytest.mark.parametrize('advantage_periods', [None, 2])
+def test_step_1_does_not_depend_on_the_number_of_worker_processes(env, monkeypatch, advantage_periods):
     monkeypatch.setattr(candidate, 'CHUNK_PATHS', 3)
     results = []
     for workers in (1, 3):
@@ -307,7 +364,8 @@ def test_step_1_does_not_depend_on_the_number_of_worker_processes(env, monkeypat
         candidate.share_with_workers(agent)
         pool = candidate.worker_pool(workers)
         try:
-            result = solver.policy_evaluation(agent, 8, proposal(), initial_state_sampler(env), 2, pool)
+            result = solver.policy_evaluation(agent, 8, proposal(), initial_state_sampler(env), 2, advantage_periods,
+                                              pool)
         finally:
             if pool is not None:
                 pool.close()
@@ -328,19 +386,26 @@ def test_step_1_does_not_depend_on_the_number_of_worker_processes(env, monkeypat
     assert 0 < info['sampled_states'] < info['visited_pairs']
 
 
-def test_step_1_gives_the_compared_periods_of_every_sampled_state(env):
+def test_step_1_gives_the_number_of_compared_periods_of_every_sampled_state(env):
     agent = make_agent(env)
     candidate.share_with_workers(agent)
     initial_states = initial_state_sampler(env)(1, 12)
     scenarios = scenarios_of(agent, 12, seed=7)
-    result = candidate._candidate_task((network_coefficients(agent.policy_network), initial_states,
-                                        tuple(array.numpy() for array in scenarios), 5, 2))
+    task = (network_coefficients(agent.policy_network), initial_states,
+            tuple(array.numpy() for array in scenarios), 5, 2)
+    to_the_end, truncated = candidate._candidate_task((*task, None)), candidate._candidate_task((*task, 4))
     rows = candidate.greedy_rows(agent, initial_states, scenarios)
-    sampled = candidate.sampled_rows(agent, rows, 2, np.random.default_rng(5))
+    rng = np.random.default_rng(5)
+    sampled = torch.nonzero(candidate.sampled_rows(agent, rows, 2, rng))[:, 0]
     expected = [int(scenarios[0][omega]) - int(period) + 1
                 for omega, period in zip(rows['scenario'][sampled], rows['period'][sampled])]
-    assert result['compared_periods'].tolist() == expected
+    assert to_the_end['compared_periods'].tolist() == expected
     assert min(expected) == 1 and max(expected) > 1
+    assert truncated['compared_periods'].tolist() == [5] * len(sampled)
+    np.testing.assert_array_equal(truncated['states'], to_the_end['states'])
+    arrivals = candidate.arrivals_after_the_end(agent, scenarios, 4, rng)
+    np.testing.assert_array_equal(truncated['advantages'], candidate.truncated_advantages(
+        agent, rows, sampled, torch.from_numpy(truncated['candidates']), arrivals, 4).numpy())
 
 
 def test_the_chunks_interleave_the_paths(monkeypatch):
@@ -362,7 +427,7 @@ def test_step_1_gives_every_chunk_the_paths_of_interleaved_chunks(env, monkeypat
     mapped = candidate._map
     monkeypatch.setattr(candidate, '_map', lambda pool, task, arguments: tasks.extend(arguments) or mapped(pool, task,
                                                                                                          arguments))
-    solver.policy_evaluation(agent, 8, proposal(), initial_state_sampler(env), 2, None)
+    solver.policy_evaluation(agent, 8, proposal(), initial_state_sampler(env), 2, None, None)
     lengths = np.concatenate([task[2][0] for task in tasks])
     order = np.concatenate([chunk.numpy() for chunk in candidate.interleaved_chunks(8)])
     paths = iteration_sample_paths(agent, proposal(), 1, 8, agent.discount_factor)
@@ -813,6 +878,19 @@ def test_a_proposal_with_a_non_finite_objective_stops_the_training(env, monkeypa
         make_agent(env).train_candidate(**settings(env, max_iterations=1))
 
 
+def test_training_compares_the_set_number_of_periods(env, monkeypatch):
+    compared, update = [], PPOCandidateSolver.policy_update
+    monkeypatch.setattr(PPOCandidateSolver, 'policy_update', lambda self, *arguments: (
+        compared.append(arguments[5]) or update(self, *arguments)))
+    make_agent(env).train_candidate(**settings(env, max_iterations=2, advantage_periods=3))
+    assert len(compared) == 2 and all(bool((periods == 4).all()) for periods in compared)
+
+
+def test_advantage_periods_must_not_be_negative(env):
+    with pytest.raises(ValueError, match='advantage_periods'):
+        make_agent(env).train_candidate(**settings(env, advantage_periods=-1))
+
+
 def test_an_iteration_without_a_sampled_state_stops_the_training(env):
     with pytest.raises(ValueError, match='sampling_interval'):
         make_agent(env).train_candidate(**settings(env, max_iterations=1, sampling_interval=10 ** 9))
@@ -874,4 +952,4 @@ def test_systematic_rows_needs_rows_sorted_by_path():
 def test_a_task_needs_the_agent_that_share_with_workers_gives(monkeypatch, task):
     monkeypatch.setattr(candidate, '_SHARED', {})
     with pytest.raises(RuntimeError, match="share_with_workers"):
-        getattr(candidate, task)((None, None, None, None, None)[:5 if task == '_candidate_task' else 3])
+        getattr(candidate, task)((None,) * (6 if task == '_candidate_task' else 3))

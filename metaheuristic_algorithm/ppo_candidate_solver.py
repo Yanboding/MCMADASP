@@ -245,6 +245,49 @@ def candidate_advantages(agent, rows, sampled, candidates, scenarios):
     return advantages, branches, sum(m is not None for m in merged), rounds.numpy()
 
 
+def arrivals_after_the_end(agent, scenarios, periods, rng):
+    """The arrivals of the paths with new arrivals from the end of every path to periods periods after the longest."""
+    lengths, arrivals, _ = scenarios
+    extended = torch.cat([arrivals, arrivals.new_zeros((len(arrivals), periods, arrivals.shape[2]))], dim=1)
+    after = torch.arange(extended.shape[1]) >= lengths[:, None] - 1
+    extended[after] = agent.env.arrival_generator.rvs(int(after.sum()), rng, as_tensor=True)
+    return extended
+
+
+def truncated_advantages(agent, rows, sampled, candidates, arrivals, periods):
+    """The advantages of the candidates from the costs of the sampled state's period and of the next periods, the j-th
+    with weight discount_factor ** j. The work that is left after them pays the overtime cost of its day: every regular
+    slot booked on a later day, and every slot of a waiting patient, as if the treatments started in the next period."""
+    end, horizon, num_types = agent.end_of_period_action, agent.env.planning_horizon, agent.env.num_types
+    every = torch.arange(len(sampled))
+    actions = rows['actions'][sampled]
+    compared = candidates.clone()
+    compared[every, actions] = True
+    row, action = torch.nonzero(compared, as_tuple=True)
+    scenario, period = rows['scenario'][sampled][row], rows['period'][sampled][row]
+
+    states = rows['states'][sampled][row]
+    costs = states[:, 2 * horizon:] @ agent.postponing_costs
+    booking = action != end
+    booked, booking_costs = agent._book(states[booking], action[booking])
+    states[booking], period_costs = finish_period(agent, booked)
+    costs[booking] = booking_costs + period_costs
+    for j in range(1, periods + 1):
+        states, period_costs = finish_period(
+            agent, next_period_first_states(agent, states, scenario, period + j - 1, arrivals))
+        costs += agent.discount_factor ** j * period_costs
+    slots_of_types = agent.booking_state_changes[:num_types, :horizon]
+    costs += agent.discount_factor ** (periods + 1) * (
+        states[:, 1:horizon] @ agent.overtime_costs[:horizon - 1]
+        + states[:, 2 * horizon:] @ (slots_of_types @ agent.overtime_costs))
+
+    advantages = torch.zeros(candidates.shape, dtype=torch.float64)
+    advantages[row, action] = costs
+    advantages = torch.where(candidates, advantages - advantages[every, actions][:, None], 0.0)
+    advantages[advantages.abs() < ROUNDOFF] = 0.0
+    return advantages
+
+
 def shared_agent():
     if 'agent' not in _SHARED:
         raise RuntimeError("share_with_workers must give the worker processes the agent before a task runs.")
@@ -252,20 +295,26 @@ def shared_agent():
 
 
 def _candidate_task(arguments):
-    coefficients, initial_states, scenarios, seed, interval = arguments
+    coefficients, initial_states, scenarios, seed, interval, advantage_periods = arguments
     agent = shared_agent()
     load_network_coefficients(agent.policy_network, coefficients)
     scenarios = tuple(map(torch.from_numpy, scenarios))
     rows = greedy_rows(agent, initial_states, scenarios)
-    sampled = torch.nonzero(sampled_rows(agent, rows, interval, np.random.default_rng(seed)))[:, 0]
+    rng = np.random.default_rng(seed)
+    sampled = torch.nonzero(sampled_rows(agent, rows, interval, rng))[:, 0]
     candidates = candidate_actions(agent, rows['feasible'][sampled], rows['actions'][sampled])
-    advantages, branches, coupled, _ = candidate_advantages(agent, rows, sampled, candidates, scenarios)
-    compared_periods = scenarios[0][rows['scenario'][sampled]] - rows['period'][sampled] + 1
+    if advantage_periods is None:
+        advantages, _, coupled, _ = candidate_advantages(agent, rows, sampled, candidates, scenarios)
+        compared_periods = scenarios[0][rows['scenario'][sampled]] - rows['period'][sampled] + 1
+    else:
+        arrivals = arrivals_after_the_end(agent, scenarios, advantage_periods, rng)
+        advantages, coupled = truncated_advantages(agent, rows, sampled, candidates, arrivals, advantage_periods), 0
+        compared_periods = torch.full((len(sampled),), advantage_periods + 1)
     return {'states': rows['states'][sampled].numpy(), 'feasible': rows['feasible'][sampled].numpy(),
             'actions': rows['actions'][sampled].numpy(), 'weights': rows['weights'][sampled].numpy(),
             'candidates': candidates.numpy(), 'advantages': advantages.numpy(),
             'compared_periods': compared_periods.numpy(), 'path_costs': rows['path_costs'].numpy(),
-            'visited_pairs': len(rows['scenario']), 'branches': branches, 'coupled': coupled}
+            'visited_pairs': len(rows['scenario']), 'branches': int(candidates.sum()), 'coupled': coupled}
 
 
 def period_weights(scales, compared_periods):
@@ -354,7 +403,7 @@ class PPOCandidateSolver:
         self.kept = [[torch.from_numpy(column) for column in data] for data in state['kept']]
 
     def policy_evaluation(self, agent, sample_path_number, sample_path_proposal, initial_state_sampler,
-                          sampling_interval, pool):
+                          sampling_interval, advantage_periods, pool):
         paths = iteration_sample_paths(agent, sample_path_proposal, self.iteration, sample_path_number,
                                        self.discount_factor)
         if any(path.terminal == Terminal.TRUNCATED for path in paths):
@@ -371,7 +420,7 @@ class PPOCandidateSolver:
             longest = int(lengths[rows].max())
             tasks.append((coefficients, [initial_states[row] for row in rows],
                           (lengths[rows], arrivals[rows, :longest], factors[rows, :longest]), int(seed),
-                          sampling_interval))
+                          sampling_interval, advantage_periods))
         chunks = _map(pool, _candidate_task, tasks)
         data = [torch.from_numpy(np.concatenate([chunk[key] for chunk in chunks])) for key in (
             'states', 'feasible', 'actions', 'weights', 'candidates', 'advantages', 'compared_periods')]
@@ -465,15 +514,17 @@ class PPOCandidateSolver:
         return accepted, change, half_window
 
     def solve(self, agent, sample_path_number, sample_path_proposal, initial_state_sampler, sampling_interval,
-              heldout_path_number=256, workers=None, max_iterations=400, max_iterations_without_update=10,
-              policy_epochs=10, batch_size=4096, checkpoint=None, checkpoint_every=10, state=None, verbose=True,
-              update_threads=None):
+              advantage_periods=None, heldout_path_number=256, workers=None, max_iterations=400,
+              max_iterations_without_update=10, policy_epochs=10, batch_size=4096, checkpoint=None,
+              checkpoint_every=10, state=None, verbose=True, update_threads=None):
         update_threads = available_threads() if update_threads is None else int(update_threads)
         workers = available_threads() if workers is None else int(workers)
         if heldout_path_number < 2:
             raise ValueError(f"heldout_path_number must be at least 2, got {heldout_path_number}.")
         if sampling_interval < 1:
             raise ValueError(f"sampling_interval must be at least 1, got {sampling_interval}.")
+        if advantage_periods is not None and advantage_periods < 0:
+            raise ValueError(f"advantage_periods must be None or at least 0, got {advantage_periods}.")
         block_after_training = int(np.ceil((max_iterations + 1) * sample_path_number / heldout_path_number))
         heldout_states = torch.tensor(np.array([np.concatenate(first) for first in initial_state_sampler(
             block_after_training, heldout_path_number)], dtype=float))
@@ -493,7 +544,7 @@ class PPOCandidateSolver:
                 self.iteration += 1
                 self.iteration_coefficients.append(network_coefficients(self.policy_network))
                 data, info = self.policy_evaluation(agent, sample_path_number, sample_path_proposal,
-                                                    initial_state_sampler, sampling_interval, pool)
+                                                    initial_state_sampler, sampling_interval, advantage_periods, pool)
                 evaluated = time.time()
 
                 self.kept.append(data)

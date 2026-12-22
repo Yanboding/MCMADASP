@@ -219,13 +219,15 @@ class AtomicActionAgent(InfiniteRTAgent):
         )
 
     def train_candidate(self, sample_path_number, sample_path_proposal, initial_state_sampler, sampling_interval,
-                        heldout_path_number=256, workers=None, max_iterations=400, max_iterations_without_update=10,
-                        policy_epochs=10, batch_size=4096, policy_learning_rate=3e-4, policy_step=1.0, checkpoint=None,
-                        checkpoint_every=10, state=None, verbose=True, update_threads=None):
+                        advantage_periods=None, heldout_path_number=256, workers=None, max_iterations=400,
+                        max_iterations_without_update=10, policy_epochs=10, batch_size=4096, policy_learning_rate=3e-4,
+                        policy_step=1.0, checkpoint=None, checkpoint_every=10, state=None, verbose=True,
+                        update_threads=None):
         solver = PPOCandidateSolver(self.policy_network, self.discount_factor,
                                     policy_learning_rate=policy_learning_rate, policy_step=policy_step)
         return solver.solve(
             self, int(sample_path_number), sample_path_proposal, initial_state_sampler, int(sampling_interval),
+            advantage_periods=advantage_periods,
             heldout_path_number=heldout_path_number,
             workers=workers,
             max_iterations=max_iterations,

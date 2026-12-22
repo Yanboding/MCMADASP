@@ -63,7 +63,7 @@ DEFAULT_ATOMIC_PPO_CANDIDATE_AGENT_ARGS = {
     },
 }
 
-OPTIONAL_ATOMIC_PPO_CANDIDATE_AGENT_ARGS = ('workers', 'update_threads', 'policy_step')
+OPTIONAL_ATOMIC_PPO_CANDIDATE_AGENT_ARGS = ('workers', 'update_threads', 'policy_step', 'advantage_periods')
 
 # The starting values and the optional fields of an atomic policy training, by the method of train --method.
 ATOMIC_TRAINING_AGENT_ARGS = {
