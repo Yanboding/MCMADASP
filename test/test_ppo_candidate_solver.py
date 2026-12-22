@@ -286,13 +286,30 @@ def test_step_1_does_not_depend_on_the_number_of_worker_processes(env, monkeypat
     for tensor_one, tensor_three in zip(one[:-1], three[:-1]):
         assert torch.equal(tensor_one, tensor_three)
     assert one[-1] == three[-1]
-    states, feasible, actions, weights, candidates, advantages, info = one
+    states, feasible, actions, weights, candidates, advantages, compared_periods, info = one
     assert set(info) == INFO_KEYS
+    assert len(compared_periods) == len(states)
     assert info['sampled_states'] == len(states) == len(advantages) > 0
     assert info['candidate_pairs'] == int(candidates.sum()) > 0
     assert info['improving_states'] == int((advantages.min(dim=1).values < 0).sum())
     assert bool((actions != agent.end_of_period_action).all())
     assert 0 < info['sampled_states'] < info['visited_pairs']
+
+
+def test_step_1_gives_the_compared_periods_of_every_sampled_state(env):
+    agent = make_agent(env)
+    candidate.share_with_workers(agent)
+    initial_states = initial_state_sampler(env)(1, 12)
+    scenarios = scenarios_of(agent, 12, seed=7)
+    result = candidate._candidate_task((network_coefficients(agent.policy_network), initial_states,
+                                        tuple(array.numpy() for array in scenarios), 5, 2))
+    rows = candidate.greedy_rows(agent, initial_states, scenarios)
+    booking = rows['actions'] != agent.end_of_period_action
+    sampled = candidate.systematic_rows(rows['scenario'], booking, 2, np.random.default_rng(5))
+    expected = [int(scenarios[0][omega]) - int(period) + 1
+                for omega, period in zip(rows['scenario'][sampled], rows['period'][sampled])]
+    assert result['compared_periods'].tolist() == expected
+    assert min(expected) == 1 and max(expected) > 1
 
 
 def test_the_chunks_interleave_the_paths(monkeypatch):
@@ -341,21 +358,29 @@ def test_heldout_costs_are_the_greedy_costs_of_the_paths_in_path_order(env, monk
 def update_inputs(agent):
     rows, scenarios, sampled, candidates = sampled_candidates(agent, 12, seed=7)
     advantages, *_ = candidate.candidate_advantages(agent, rows, sampled, candidates, scenarios)
+    compared_periods = scenarios[0][rows['scenario'][sampled]] - rows['period'][sampled] + 1
     return (rows['states'][sampled] / agent.feature_scale, rows['feasible'][sampled], rows['actions'][sampled],
-            rows['weights'][sampled], candidates, advantages)
+            rows['weights'][sampled], candidates, advantages, compared_periods)
 
 
 def without_feasible(inputs):
-    features, _, actions, weights, candidates, advantages = inputs
-    return features, actions, weights, candidates, advantages
+    features, _, *others = inputs
+    return features, *others
 
 
 def least_squares_update(network, inputs, step, policy_epochs, batch_size, rng, learning_rate):
-    features, feasible, actions, weights, candidates, advantages = inputs
+    features, feasible, actions, weights, candidates, advantages, compared_periods = inputs
     choice = candidates.clone()
     choice[torch.arange(len(actions)), actions] = True
+    scales = np.array([float(row[own].abs().mean()) if own.any() else 0.0
+                       for row, own in zip(advantages, candidates)])
+    remaining = compared_periods.numpy().astype(float)
+    slope = np.polyfit(np.log(remaining[scales > 0]), np.log(scales[scales > 0]), 1)[0]
+    weights = weights * torch.from_numpy(remaining ** slope / np.mean(remaining ** slope))
     with torch.no_grad():
-        target = network(features) - step * advantages / advantages[candidates].abs().mean()
+        target = network(features).clone()
+        for row in np.flatnonzero(scales):
+            target[row] -= step * advantages[row] / scales[row]
     order = torch.from_numpy(rng.permutation(len(features)))
     validation, fit = order[:len(features) // 2], order[len(features) // 2:]
 
@@ -400,10 +425,37 @@ def test_least_squares_update_equals_the_update_written_out(env):
         torch.testing.assert_close(parameter, expected_parameter, rtol=1e-6, atol=1e-9)
 
 
+def test_a_state_with_only_zero_advantages_keeps_its_scores_as_targets():
+    network = torch.nn.Linear(4, 3, bias=False, dtype=torch.float64)
+    before = network.weight.detach().clone()
+    candidates = torch.tensor([[False, True, True]] * 4)
+    advantages = torch.tensor([[0.0, -5.0, 2.0], [0.0, 0.0, 0.0], [0.0, 300.0, 100.0], [0.0, -1.0, 7.0]],
+                              dtype=torch.float64)
+    solver = PPOCandidateSolver(network, 0.99, policy_learning_rate=1e-2)
+    solver.rng = np.random.default_rng(3)
+    solver.policy_update(torch.eye(4, dtype=torch.float64).repeat(8, 1), torch.zeros(32, dtype=torch.int64),
+                         torch.ones(32, dtype=torch.float64), candidates.repeat(8, 1), advantages.repeat(8, 1),
+                         torch.tensor([1, 2, 3, 4]).repeat(8), policy_epochs=20, batch_size=4, update_threads=1)
+    with torch.no_grad():
+        assert torch.equal(network.weight[:, 1], before[:, 1])
+        assert not torch.equal(network.weight, before)
+
+
+def test_the_weights_are_a_power_of_the_compared_periods_with_the_slope_of_the_mean_absolute_advantages():
+    compared_periods = torch.tensor([1, 2, 5, 9, 30])
+    scales = 40.0 * compared_periods.to(torch.float64) ** 0.7
+    scales[3] = 0.0
+    weights = candidate.period_weights(scales, compared_periods)
+    expected = compared_periods.numpy() ** 0.7
+    np.testing.assert_allclose(weights.numpy(), expected / expected.mean(), rtol=1e-9)
+    one_length = candidate.period_weights(torch.tensor([3.0, 8.0], dtype=torch.float64), torch.tensor([4, 4]))
+    np.testing.assert_allclose(one_length.numpy(), 1.0, rtol=1e-12)
+
+
 def test_least_squares_update_does_not_depend_on_the_unit_of_the_advantages(env):
     agent = make_agent(env)
     inputs = update_inputs(agent)
-    scaled = (*inputs[:5], 1000 * inputs[5])
+    scaled = (*inputs[:5], 1000 * inputs[5], inputs[6])
     updated = []
     for of in (inputs, scaled):
         network = copy.deepcopy(agent.policy_network)
@@ -417,8 +469,9 @@ def test_least_squares_update_does_not_depend_on_the_unit_of_the_advantages(env)
 
 def test_least_squares_update_moves_the_greedy_action_to_a_candidate_with_a_large_negative_advantage(env):
     agent = make_agent(env)
-    features, feasible, actions, weights, candidates, _ = update_inputs(agent)
-    row, greedy, better, _ = first_candidate_row((features, feasible, actions, weights, candidates, None))
+    inputs = update_inputs(agent)
+    features, feasible, actions, weights, candidates, _, compared_periods = inputs
+    row, greedy, better, _ = first_candidate_row(inputs)
     only = torch.zeros_like(candidates[row:row + 1])
     only[0, better] = True
     network = torch.nn.Linear(features.shape[1], feasible.shape[1], dtype=features.dtype)
@@ -430,8 +483,8 @@ def test_least_squares_update_moves_the_greedy_action_to_a_candidate_with_a_larg
     solver.rng = np.random.default_rng(3)
     twice = lambda tensor: tensor[[row, row]]
     solver.policy_update(twice(features), twice(actions), twice(weights), only.repeat(2, 1),
-                         torch.where(only, -10.0, 0.0).to(torch.float64).repeat(2, 1), policy_epochs=2000,
-                         batch_size=16, update_threads=1)
+                         torch.where(only, -10.0, 0.0).to(torch.float64).repeat(2, 1), twice(compared_periods),
+                         policy_epochs=2000, batch_size=16, update_threads=1)
     with torch.no_grad():
         scores = network(features[row:row + 1])[0]
     assert float(scores[better] - scores[greedy]) == pytest.approx(1.5 - 0.5, abs=0.05)
@@ -440,7 +493,7 @@ def test_least_squares_update_moves_the_greedy_action_to_a_candidate_with_a_larg
 def first_candidate_row(inputs):
     """The first sampled state with a candidate: its row, its greedy action, its first candidate and a feasible
     action that is neither."""
-    _, feasible, actions, _, candidates, _ = inputs
+    _, feasible, actions, _, candidates, _, _ = inputs
     row = int(torch.nonzero(candidates.any(dim=1))[0, 0])
     greedy, first = int(actions[row]), int(torch.nonzero(candidates[row])[0, 0])
     other = next(a for a in torch.nonzero(feasible[row])[:, 0].tolist() if a not in (greedy, first))
@@ -463,7 +516,7 @@ def decreasing_heldout_costs(rejected_calls=(), calls=None):
 def test_training_logs_every_iteration_and_ends_with_the_last_iterate(env, monkeypatch):
     monkeypatch.setattr(candidate, 'heldout_costs', decreasing_heldout_costs())
     agent = make_agent(env)
-    result = agent.train_candidate(**settings(env))
+    result = agent.train_candidate(**settings(env, policy_epochs=20))
     assert set(result) == STATE_KEYS
     assert (result['iteration'], result['finished']) == (3, True)
     log = result['log']
@@ -473,7 +526,7 @@ def test_training_logs_every_iteration_and_ends_with_the_last_iterate(env, monke
         assert row['visited_pairs'] > row['sampled_states'] > 0 and row['candidate_pairs'] > 0
         assert row['policy_cost'] > 0 and row['heldout_cost'] > 0
         assert row['accepted'] == 1
-    again = agent.train_candidate(**settings(env, state=result))
+    again = agent.train_candidate(**settings(env, policy_epochs=20, state=result))
     assert again['log'] == result['log']
 
 

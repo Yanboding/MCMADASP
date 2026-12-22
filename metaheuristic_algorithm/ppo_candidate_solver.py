@@ -247,11 +247,21 @@ def _candidate_task(arguments):
     sampled = torch.nonzero(systematic_rows(rows['scenario'], booking, interval, np.random.default_rng(seed)))[:, 0]
     candidates = candidate_actions(agent, rows['feasible'][sampled], rows['actions'][sampled])
     advantages, branches, coupled, _ = candidate_advantages(agent, rows, sampled, candidates, scenarios)
+    compared_periods = scenarios[0][rows['scenario'][sampled]] - rows['period'][sampled] + 1
     return {'states': rows['states'][sampled].numpy(), 'feasible': rows['feasible'][sampled].numpy(),
             'actions': rows['actions'][sampled].numpy(), 'weights': rows['weights'][sampled].numpy(),
             'candidates': candidates.numpy(), 'advantages': advantages.numpy(),
-            'path_costs': rows['path_costs'].numpy(), 'visited_pairs': len(rows['scenario']),
-            'branches': branches, 'coupled': coupled}
+            'compared_periods': compared_periods.numpy(), 'path_costs': rows['path_costs'].numpy(),
+            'visited_pairs': len(rows['scenario']), 'branches': branches, 'coupled': coupled}
+
+
+def period_weights(scales, compared_periods):
+    periods = compared_periods.to(torch.float64)
+    used = scales > 0
+    design = torch.stack([torch.ones(int(used.sum()), dtype=torch.float64), periods[used].log()], dim=1)
+    slope = torch.linalg.lstsq(design, scales[used].log()[:, None], driver='gelsd').solution[1, 0]
+    weights = periods ** slope
+    return weights / weights.mean()
 
 
 def heldout_paths(agent, sample_path_proposal, size, discount_factor, iteration):
@@ -344,7 +354,8 @@ class PPOCandidateSolver:
                           sampling_interval))
         chunks = _map(pool, _candidate_task, tasks)
         joined = tuple(torch.from_numpy(np.concatenate([chunk[key] for chunk in chunks]))
-                       for key in ('states', 'feasible', 'actions', 'weights', 'candidates', 'advantages'))
+                       for key in ('states', 'feasible', 'actions', 'weights', 'candidates', 'advantages',
+                                   'compared_periods'))
         if not len(joined[0]):
             raise ValueError(f"No booking step of the {sample_path_number} sample paths was sampled: sampling_interval "
                              f"{sampling_interval} is larger than the booking steps of every path.")
@@ -361,14 +372,17 @@ class PPOCandidateSolver:
         }
         return (*joined, info)
 
-    def policy_update(self, features, actions, weights, candidates, advantages, policy_epochs, batch_size,
-                      update_threads):
-        if not candidates.any() or not advantages[candidates].abs().max() > 0:
+    def policy_update(self, features, actions, weights, candidates, advantages, compared_periods, policy_epochs,
+                      batch_size, update_threads):
+        scales = (advantages.abs() * candidates).sum(dim=1) / candidates.sum(dim=1).clamp(min=1)
+        if not scales.any():
             return 0.0
+        weights = weights * period_weights(scales, compared_periods)
         fitted = candidates.clone()
         fitted[torch.arange(len(actions)), actions] = True
         with torch.no_grad():
-            target = self.policy_network(features) - self.step * advantages / advantages[candidates].abs().mean()
+            target = (self.policy_network(features)
+                      - self.step * advantages / torch.where(scales > 0, scales, 1)[:, None])
         order = torch.from_numpy(self.rng.permutation(len(features)))
         validation, fit = order[:len(features) // 2], order[len(features) // 2:]
 
@@ -432,8 +446,9 @@ class PPOCandidateSolver:
                 self.step = self.policy_step
                 self.iteration_coefficients.append(network_coefficients(self.policy_network))
 
-                states, feasible, actions, weights, candidates, advantages, info = self.policy_evaluation(
-                    agent, sample_path_number, sample_path_proposal, initial_state_sampler, sampling_interval, pool)
+                (states, feasible, actions, weights, candidates, advantages, compared_periods,
+                 info) = self.policy_evaluation(agent, sample_path_number, sample_path_proposal, initial_state_sampler,
+                                                sampling_interval, pool)
                 evaluated = time.time()
 
                 scenarios = heldout_paths(agent, sample_path_proposal, heldout_path_number, self.discount_factor,
@@ -447,8 +462,8 @@ class PPOCandidateSolver:
                 saved = network_coefficients(self.policy_network)
                 for proposals in itertools.count(1):
                     updating = time.time()
-                    objective = self.policy_update(features, actions, weights, candidates, advantages, policy_epochs,
-                                                   batch_size, update_threads)
+                    objective = self.policy_update(features, actions, weights, candidates, advantages,
+                                                   compared_periods, policy_epochs, batch_size, update_threads)
                     update_seconds += time.time() - updating
                     if not np.isfinite(objective):
                         raise RuntimeError(f"The policy update of iteration {self.iteration} gave a non-finite "
