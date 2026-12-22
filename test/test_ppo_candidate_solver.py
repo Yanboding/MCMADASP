@@ -3,6 +3,7 @@ greedy policy's sample paths, on the toy64 instance with a small policy network.
 import copy
 import os
 import sys
+from types import SimpleNamespace
 
 import numpy as np
 import pytest
@@ -387,42 +388,72 @@ def least_squares_update(network, inputs, step, policy_epochs, batch_size, rng, 
     def loss(rows):
         return (weights[rows] * ((network(features[rows]) - target[rows]) ** 2 * choice[rows]).sum(dim=1)).sum()
 
-    optimizer = torch.optim.Adam(network.parameters(), lr=learning_rate)
+    start = network_coefficients(network)
     with torch.no_grad():
-        best = (float(loss(validation)), network_coefficients(network), 0)
-    epochs = 0
-    while epochs < policy_epochs and epochs < 2 * best[2] + 1:
-        epochs += 1
+        values = [float(loss(validation))]
+    optimizer = torch.optim.Adam(network.parameters(), lr=learning_rate)
+    for _ in range(policy_epochs):
         for rows in fit[torch.from_numpy(rng.permutation(len(fit)))].split(batch_size):
             optimizer.zero_grad()
             (loss(rows) / len(rows)).backward()
             optimizer.step()
         with torch.no_grad():
-            value = float(loss(validation))
-        if value < best[0]:
-            best = (value, network_coefficients(network), epochs)
-    load_network_coefficients(network, best[1])
-    return best[0] / len(validation), epochs
+            values.append(float(loss(validation)))
+    epochs = values.index(min(values))
+    load_network_coefficients(network, start)
+    optimizer = torch.optim.Adam(network.parameters(), lr=learning_rate)
+    for _ in range(epochs):
+        for rows in order[torch.from_numpy(rng.permutation(len(order)))].split(batch_size):
+            optimizer.zero_grad()
+            (loss(rows) / len(rows)).backward()
+            optimizer.step()
+    return values[epochs] / len(validation), epochs
 
 
 def test_least_squares_update_equals_the_update_written_out(env):
     agent = make_agent(env)
     inputs = update_inputs(agent)
     control = copy.deepcopy(agent.policy_network)
-    solver = PPOCandidateSolver(agent.policy_network, agent.discount_factor, policy_learning_rate=1e-3,
+    solver = PPOCandidateSolver(agent.policy_network, agent.discount_factor, policy_learning_rate=1e-2,
                                 policy_step=0.5)
     solver.rng = np.random.default_rng(3)
     calls = {'control': 0, 'solver': 0}
     control.register_forward_pre_hook(lambda module, arguments: calls.update(control=calls['control'] + 1))
     agent.policy_network.register_forward_pre_hook(lambda module, arguments: calls.update(solver=calls['solver'] + 1))
-    expected, epochs = least_squares_update(control, inputs, 0.5, policy_epochs=400, batch_size=16,
-                                            rng=np.random.default_rng(3), learning_rate=1e-3)
-    assert 1 < epochs < 400
-    value = solver.policy_update(*without_feasible(inputs), policy_epochs=400, batch_size=16, update_threads=1)
-    assert value == pytest.approx(expected, rel=1e-9)
+    expected, epochs = least_squares_update(control, inputs, 0.5, policy_epochs=60, batch_size=16,
+                                            rng=np.random.default_rng(3), learning_rate=1e-2)
+    assert 1 < epochs < 60
+    value, fitted_epochs = solver.policy_update(*without_feasible(inputs), policy_epochs=60, batch_size=16,
+                                                update_threads=1)
+    assert (value, fitted_epochs) == (pytest.approx(expected, rel=1e-9), epochs)
     assert calls['solver'] == calls['control']
     for parameter, expected_parameter in zip(agent.policy_network.parameters(), control.parameters()):
         torch.testing.assert_close(parameter, expected_parameter, rtol=1e-6, atol=1e-9)
+
+
+def test_the_fit_goes_on_when_the_validation_value_rises_before_it_falls():
+    class Network(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.position = torch.nn.Parameter(torch.zeros(1, dtype=torch.float64))
+
+        def forward(self, features):
+            falls_then_rises = self.position * (self.position - 1) / 2
+            scores = features[:, 0] * self.position + features[:, 1] * falls_then_rises
+            return torch.stack([torch.zeros_like(scores), scores], dim=1)
+
+    network = Network()
+    solver = PPOCandidateSolver(network, 0.99, policy_learning_rate=0.1, policy_step=2.0)
+    # the first half of the states is the validation half
+    solver.rng = SimpleNamespace(permutation=np.arange)
+    features = torch.tensor([[0.0, 1.0]] * 4 + [[1.0, 0.0]] * 4, dtype=torch.float64)
+    value, epochs = solver.policy_update(
+        features, torch.zeros(8, dtype=torch.int64), torch.ones(8, dtype=torch.float64),
+        torch.tensor([[False, True]] * 8), torch.tensor([[0.0, -1.0]] * 8, dtype=torch.float64),
+        torch.ones(8, dtype=torch.int64), policy_epochs=60, batch_size=8, update_threads=1)
+    # the squares of a validation state start at 4, rise until the position is 1/2 and are below 4 from position 1 on
+    assert epochs > 10 and value < 4
+    assert float(network.position) > 1
 
 
 def test_a_state_with_only_zero_advantages_keeps_its_scores_as_targets():
@@ -620,7 +651,7 @@ def test_the_solver_has_no_objective_but_the_least_squares_update(env):
 
 
 def test_a_proposal_with_a_non_finite_objective_stops_the_training(env, monkeypatch):
-    monkeypatch.setattr(PPOCandidateSolver, 'policy_update', lambda self, *arguments: float('nan'))
+    monkeypatch.setattr(PPOCandidateSolver, 'policy_update', lambda self, *arguments: (float('nan'), 1))
     with pytest.raises(RuntimeError, match='non-finite'):
         make_agent(env).train_candidate(**settings(env, max_iterations=1))
 

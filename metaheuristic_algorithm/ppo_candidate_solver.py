@@ -376,7 +376,7 @@ class PPOCandidateSolver:
                       batch_size, update_threads):
         scales = (advantages.abs() * candidates).sum(dim=1) / candidates.sum(dim=1).clamp(min=1)
         if not scales.any():
-            return 0.0
+            return 0.0, 0
         weights = weights * period_weights(scales, compared_periods)
         fitted = candidates.clone()
         fitted[torch.arange(len(actions)), actions] = True
@@ -384,31 +384,35 @@ class PPOCandidateSolver:
             target = (self.policy_network(features)
                       - self.step * advantages / torch.where(scales > 0, scales, 1)[:, None])
         order = torch.from_numpy(self.rng.permutation(len(features)))
-        validation, fit = order[:len(features) // 2], order[len(features) // 2:]
+        validation, training = order[:len(order) // 2], order[len(order) // 2:]
+        start = network_coefficients(self.policy_network)
 
         def squares(rows):
             residuals = (self.policy_network(features[rows]) - target[rows]) ** 2
             return (weights[rows] * (residuals * fitted[rows]).sum(dim=1)).sum()
 
-        def fit_with_early_stopping():
+        def fit_epoch(optimizer, states):
+            for rows in states[torch.from_numpy(self.rng.permutation(len(states)))].split(batch_size):
+                optimizer.zero_grad()
+                (squares(rows) / len(rows)).backward()
+                optimizer.step()
+
+        def fit_and_refit():
             optimizer = torch.optim.Adam(self.policy_network.parameters(), lr=self.policy_learning_rate)
             with torch.no_grad():
-                lowest, best, best_epoch = float(squares(validation)), network_coefficients(self.policy_network), 0
-            for epoch in range(1, policy_epochs + 1):
-                if epoch > 2 * best_epoch + 1:
-                    break
-                for rows in fit[torch.from_numpy(self.rng.permutation(len(fit)))].split(batch_size):
-                    optimizer.zero_grad()
-                    (squares(rows) / len(rows)).backward()
-                    optimizer.step()
+                values = [float(squares(validation))]
+            for _ in range(policy_epochs):
+                fit_epoch(optimizer, training)
                 with torch.no_grad():
-                    value = float(squares(validation))
-                if value < lowest:
-                    lowest, best, best_epoch = value, network_coefficients(self.policy_network), epoch
-            load_network_coefficients(self.policy_network, best)
-            return lowest / len(validation)
+                    values.append(float(squares(validation)))
+            epochs = int(np.argmin(values))
+            load_network_coefficients(self.policy_network, start)
+            optimizer = torch.optim.Adam(self.policy_network.parameters(), lr=self.policy_learning_rate)
+            for _ in range(epochs):
+                fit_epoch(optimizer, order)
+            return values[epochs] / len(validation), epochs
 
-        return _with_update_threads(fit_with_early_stopping, update_threads)
+        return _with_update_threads(fit_and_refit, update_threads)
 
     def acceptance_test(self, pool, saved, states, scenarios):
         costs = heldout_costs(pool, network_coefficients(self.policy_network), states, scenarios)
@@ -462,8 +466,9 @@ class PPOCandidateSolver:
                 saved = network_coefficients(self.policy_network)
                 for proposals in itertools.count(1):
                     updating = time.time()
-                    objective = self.policy_update(features, actions, weights, candidates, advantages,
-                                                   compared_periods, policy_epochs, batch_size, update_threads)
+                    objective, _ = self.policy_update(features, actions, weights, candidates, advantages,
+                                                      compared_periods, policy_epochs, batch_size,
+                                                      update_threads)
                     update_seconds += time.time() - updating
                     if not np.isfinite(objective):
                         raise RuntimeError(f"The policy update of iteration {self.iteration} gave a non-finite "
