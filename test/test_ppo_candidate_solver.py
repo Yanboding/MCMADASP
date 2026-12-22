@@ -21,12 +21,12 @@ from metaheuristic_algorithm.ppo_candidate_solver import ROUNDOFF, PPOCandidateS
 from metaheuristic_algorithm.ppo_solver import (_TRAINING_STREAM, feasible_log_probabilities, iteration_sample_paths,
                                                 load_network_coefficients, network_coefficients)
 
-STATE_KEYS = {'policy_coefficients', 'iteration', 'finished', 'log', 'rng_state', 'iteration_coefficients'}
+STATE_KEYS = {'policy_coefficients', 'iteration', 'finished', 'log', 'rng_state', 'iteration_coefficients', 'kept'}
 
 LOG_KEYS = {'iteration', 'seconds', 'policy_cost', 'policy_cost_half_window', 'visited_pairs', 'sampled_states',
-            'candidate_pairs', 'improving_states', 'coupled_fraction', 'objective', 'epochs', 'selection_changes',
-            'step', 'accepted', 'changed_states', 'heldout_cost', 'heldout_change', 'heldout_half_window',
-            'evaluation_seconds', 'update_seconds', 'selection_seconds', 'heldout_seconds'}
+            'candidate_pairs', 'improving_states', 'coupled_fraction', 'fitted_iterations', 'objective', 'epochs',
+            'selection_changes', 'step', 'accepted', 'changed_states', 'heldout_cost', 'heldout_change',
+            'heldout_half_window', 'evaluation_seconds', 'update_seconds', 'selection_seconds', 'heldout_seconds'}
 INFO_KEYS = {'policy_cost', 'policy_cost_half_window', 'visited_pairs', 'sampled_states', 'candidate_pairs',
              'improving_states', 'coupled_fraction'}
 
@@ -285,10 +285,10 @@ def test_step_1_does_not_depend_on_the_number_of_worker_processes(env, monkeypat
         results.append((result, solver.rng.bit_generator.state))
     (one, state_one), (three, state_three) = results
     assert state_one == state_three
-    for tensor_one, tensor_three in zip(one[:-1], three[:-1]):
+    for tensor_one, tensor_three in zip(one[0], three[0]):
         assert torch.equal(tensor_one, tensor_three)
-    assert one[-1] == three[-1]
-    states, feasible, actions, weights, candidates, advantages, compared_periods, info = one
+    assert one[1] == three[1]
+    (states, feasible, actions, weights, candidates, advantages, compared_periods), info = one
     assert set(info) == INFO_KEYS
     assert len(compared_periods) == len(states)
     assert info['sampled_states'] == len(states) == len(advantages) > 0
@@ -620,10 +620,10 @@ def test_every_iteration_fits_the_policy_once(env, monkeypatch):
     assert [row['accepted'] for row in log] == [0, 0, 0]
 
 
-def shifted_update(solver, features, *arguments):
+def shifted_update(solver, features, *arguments, shift=1.0):
     with torch.no_grad():
         for parameter in solver.policy_network.parameters():
-            parameter += 1.0
+            parameter += shift
     return 0.5, 7
 
 
@@ -713,6 +713,38 @@ def test_the_test_cost_decreases_at_every_update_and_only_then(env):
         assert row['heldout_cost'] == pytest.approx(before['heldout_cost'] + row['accepted'] * row['heldout_change'])
 
 
+def recorded_fits(monkeypatch):
+    """The features of the states that every policy update fits. Each update shifts the coefficients by a new amount."""
+    fits = []
+    monkeypatch.setattr(PPOCandidateSolver, 'policy_update', lambda self, features, *data: (
+        fits.append(features) or shifted_update(self, features, shift=1 + 0.1 * len(fits))))
+    monkeypatch.setattr(candidate, 'changed_greedy_actions', lambda *arguments: 1)
+    return fits
+
+
+def test_an_iteration_without_update_keeps_its_step_1_data_for_the_next_fit_until_an_update(env, monkeypatch):
+    recorded_heldout_costs(monkeypatch, [(5.0, 1.0), (6.0, 1.0)] * 2 + [(-5.0, 1.0), (-3.0, 1.0)] + [(5.0, 1.0)] * 4)
+    fits = recorded_fits(monkeypatch)
+    log = make_agent(env).train_candidate(**settings(env, max_iterations=5))['log']
+    assert [row['accepted'] for row in log] == [0, 0, 1, 0, 0]
+    assert [row['fitted_iterations'] for row in log] == [1, 2, 3, 1, 2]
+    own = [row['sampled_states'] for row in log]
+    assert [len(features) for features in fits] == [own[0], sum(own[:2]), sum(own[:3]), own[3], sum(own[3:])]
+    assert torch.equal(fits[1][:own[0]], fits[0]) and torch.equal(fits[2][:sum(own[:2])], fits[1])
+    assert torch.equal(fits[4][:own[3]], fits[3])
+
+
+def test_training_stops_after_the_set_number_of_iterations_without_update(env, monkeypatch):
+    recorded_heldout_costs(monkeypatch, [(5.0, 1.0), (6.0, 1.0), (-5.0, 1.0), (-3.0, 1.0)] + [(5.0, 1.0)] * 6)
+    recorded_fits(monkeypatch)
+    saved = []
+    result = make_agent(env).train_candidate(**settings(env, max_iterations=9, max_iterations_without_update=3,
+                                                        checkpoint=saved.append, checkpoint_every=100))
+    assert [row['accepted'] for row in result['log']] == [0, 1, 0, 0, 0]
+    assert (result['iteration'], result['finished'], result['kept']) == (5, True, [])
+    assert [(state['iteration'], state['finished']) for state in saved] == [(5, True)]
+
+
 def test_the_solver_has_no_objective_but_the_least_squares_update(env):
     agent = make_agent(env)
     with pytest.raises(TypeError, match='objective'):
@@ -735,18 +767,23 @@ def test_an_iteration_without_a_sampled_state_stops_the_training(env):
 
 def test_resumed_training_equals_uninterrupted_training(env):
     saved = []
-    uninterrupted = make_agent(env).train_candidate(**settings(env, max_iterations=4, checkpoint=saved.append))
-    assert [state['iteration'] for state in saved] == [1, 2, 3, 4]
-    assert [state['finished'] for state in saved] == [False, False, False, True]
-    resumed = make_agent(env).train_candidate(**settings(env, max_iterations=4, state=saved[1]))
-    assert (resumed['iteration'], resumed['finished']) == (4, True)
+    training = settings(env, sample_path_number=16, heldout_path_number=16, max_iterations=6,
+                        max_iterations_without_update=3, policy_epochs=20)
+    uninterrupted = make_agent(env).train_candidate(**training, checkpoint=saved.append)
+    accepted = [row['accepted'] for row in uninterrupted['log']]
+    assert [state['finished'] for state in saved] == [False] * (len(saved) - 1) + [True]
+    interrupted = saved[accepted.index(0, accepted.index(1))]
+    assert not interrupted['finished'] and accepted.count(1) > 1
+    assert len(interrupted['kept']) == 1 and all(isinstance(column, np.ndarray) for column in interrupted['kept'][0])
+    resumed = make_agent(env).train_candidate(**training, state=interrupted)
     timings = ('seconds', 'evaluation_seconds', 'update_seconds', 'selection_seconds', 'heldout_seconds')
     without_seconds = lambda log: [{key: value for key, value in row.items() if key not in timings} for row in log]
     assert without_seconds(resumed['log']) == without_seconds(uninterrupted['log'])
+    assert (resumed['iteration'], resumed['finished']) == (uninterrupted['iteration'], True)
     for name, value in uninterrupted['policy_coefficients'].items():
         np.testing.assert_array_equal(resumed['policy_coefficients'][name], value)
     assert resumed['rng_state'] == uninterrupted['rng_state']
-    assert len(resumed['iteration_coefficients']) == len(uninterrupted['iteration_coefficients']) == 4
+    assert len(resumed['iteration_coefficients']) == len(uninterrupted['iteration_coefficients']) == len(accepted)
     for resumed_iteration, uninterrupted_iteration in zip(resumed['iteration_coefficients'],
                                                           uninterrupted['iteration_coefficients']):
         for name, value in uninterrupted_iteration.items():

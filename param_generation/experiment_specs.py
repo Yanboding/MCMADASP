@@ -54,6 +54,7 @@ DEFAULT_ATOMIC_PPO_CANDIDATE_AGENT_ARGS = {
         'sampling_interval': None,
         'heldout_path_number': 256,
         'max_iterations': 400,
+        'max_iterations_without_update': 10,
         'policy_epochs': 10,
         'batch_size': 4096,
         'policy_learning_rate': 0.0003,

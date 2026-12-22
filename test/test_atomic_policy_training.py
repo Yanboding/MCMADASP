@@ -642,10 +642,10 @@ def test_generation_rejects_an_unknown_activation(tmp_path, spec):
 # ----- generate_params train --method atomic_ppo_candidate, and run.py -----
 
 CANDIDATE_STATE_KEYS = {'uid', 'record', 'policy_coefficients', 'iteration', 'finished', 'log', 'rng_state',
-                        'iteration_coefficients'}
+                        'iteration_coefficients', 'kept'}
 CANDIDATE_AGENT_ARGS_KEYS = {'sample_path_length_proposal', 'policy_network_spec', 'sampling_interval',
-                             'heldout_path_number', 'max_iterations', 'policy_epochs', 'batch_size',
-                             'policy_learning_rate', 'checkpoint_every', 'seed'}
+                             'heldout_path_number', 'max_iterations', 'max_iterations_without_update', 'policy_epochs',
+                             'batch_size', 'policy_learning_rate', 'checkpoint_every', 'seed'}
 SMALL_CANDIDATE_AGENT_ARGS = {
     'sample_path_length_proposal': {'type': 'geometric', 'discount_factor_proposal': 0.5},
     'policy_network_spec': {'hidden_sizes': [8]},
@@ -687,6 +687,7 @@ def test_candidate_training_record_has_the_keys_and_the_starting_values_of_the_s
             'sampling_interval': 90,
             'heldout_path_number': 256,
             'max_iterations': 400,
+            'max_iterations_without_update': 10,
             'policy_epochs': 10,
             'batch_size': 4096,
             'policy_learning_rate': 0.0003,
