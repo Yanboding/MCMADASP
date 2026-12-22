@@ -4,7 +4,8 @@ before training instead of being ignored. Importing this package does not import
 record generation runs without it; the build functions import the networks when they are called."""
 import numpy as np
 
-POLICY_NETWORK_FIELDS = ('hidden_sizes', 'activation', 'structure')
+# With ends_only_without_feasible_booking the end-of-period action is feasible only when no booking action is.
+POLICY_NETWORK_FIELDS = ('hidden_sizes', 'activation', 'structure', 'ends_only_without_feasible_booking')
 VALUE_NETWORK_FIELDS = ('hidden_sizes', 'activation', 'structure')
 # The names of the activations and the torch.nn modules that mlp.py builds for them.
 ACTIVATIONS = {'tanh': 'Tanh', 'relu': 'ReLU'}

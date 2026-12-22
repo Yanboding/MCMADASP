@@ -370,8 +370,30 @@ def test_value_network_without_hidden_layers_is_affine(env):
     assert value(middle) == pytest.approx((value(first) + value(second)) / 2)
 
 
-def test_one_state_feasibility_and_booking_equal_the_tensor_forms(env):
+def test_the_period_ends_only_without_a_feasible_booking_when_the_policy_network_spec_says_so(env):
     agent = make_agent(env)
+    restricted = make_agent(env, policy_network_spec={**POLICY_NETWORK_SPEC,
+                                                      "ends_only_without_feasible_booking": True})
+    end, rng = agent.end_of_period_action, np.random.default_rng(5)
+    states = [tight_state(), (*tight_state()[:2], np.array([0, 0]))] + [random_state(env, rng) for _ in range(40)]
+    rows = torch.cat([state_row(state) for state in states])
+    feasible, restricted_feasible = agent._feasible(rows), restricted._feasible(rows)
+    assert torch.equal(restricted_feasible[:, :end], feasible[:, :end])
+    bookings = feasible[:, :end].any(dim=1)
+    assert bool(bookings.any()) and not bool(bookings.all())
+    assert torch.equal(restricted_feasible[:, end], ~bookings)
+    for state in states:
+        action = restricted.solve(state, 1)[1][0]
+        after = np.concatenate([(state[0] + state[1] + np.asarray(env.booking_mapping_matrix) @ action.reshape(-1)),
+                                state[2] - action.sum(axis=0)])
+        totals = after[:env.planning_horizon]
+        regular = np.minimum(totals, env.regular_capacity)
+        assert not feasible_mask(agent, (regular, totals - regular, after[env.planning_horizon:]))[:end].any()
+
+
+@pytest.mark.parametrize("rule", [{}, {"ends_only_without_feasible_booking": True}])
+def test_one_state_feasibility_and_booking_equal_the_tensor_forms(env, rule):
+    agent = make_agent(env, policy_network_spec={**POLICY_NETWORK_SPEC, **rule})
     regular_bookings, overtime_bookings, waitlist = tight_state()
     # tight_state has (day, slots) pairs that exceed the overtime capacity. The second state also has a type
     # with an empty waitlist, and the third a day (day 6) above its capacity before the booking.

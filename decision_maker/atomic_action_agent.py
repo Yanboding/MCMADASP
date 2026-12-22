@@ -69,6 +69,7 @@ class AtomicActionAgent(InfiniteRTAgent):
         self.booking_state_changes_numpy = self.booking_state_changes.numpy()
         self.booking_costs_numpy, self.overtime_costs_numpy = self.booking_costs.numpy(), self.overtime_costs.numpy()
         self.feature_scale = torch.tensor(state_feature_scale(env))
+        self.ends_only_without_feasible_booking = policy_network_spec.get('ends_only_without_feasible_booking', False)
 
         self.policy_network = build_policy_network(
             env, dict(policy_network_spec), np.random.default_rng([self.seed, 0, _POLICY_NETWORK_STREAM]))
@@ -82,7 +83,8 @@ class AtomicActionAgent(InfiniteRTAgent):
         is in it when every day is within capacity before it, every (day, slots) pair it adds stays within
         capacity (a day it adds no slots to is unchanged), and the waitlist of its type is not empty. The
         violations of every state are counted for every atomic action by one product with
-        violations_of_actions."""
+        violations_of_actions. With ends_only_without_feasible_booking the end-of-period action is in it only when no
+        booking action is."""
         regular_bookings, overtime_bookings, waitlist = states.split(self.state_sizes, dim=1)
         overtime_capacity = self.env.overtime_capacity + _TOLERANCE
         pair_overtime = torch.clamp(
@@ -93,7 +95,10 @@ class AtomicActionAgent(InfiniteRTAgent):
             overtime_bookings + torch.clamp(regular_bookings - self.env.regular_capacity, min=0.0) > overtime_capacity,
             dim=1, keepdim=True)
         violations = torch.cat([exceeded_pairs, empty_waitlist, exceeded_before], dim=1).to(torch.float32)
-        return violations @ self.violations_of_actions == 0
+        feasible = violations @ self.violations_of_actions == 0
+        if self.ends_only_without_feasible_booking:
+            feasible[:, self.end_of_period_action] = ~feasible[:, :self.end_of_period_action].any(dim=1)
+        return feasible
 
     def _feasible_state(self, state):
         """The one-state form of _feasible, used by solve: on one state the fixed cost of every operation
@@ -110,7 +115,10 @@ class AtomicActionAgent(InfiniteRTAgent):
         exceeded_before = np.any(
             overtime_bookings + np.maximum(regular_bookings - self.env.regular_capacity, 0.0) > overtime_capacity)
         violations = np.concatenate([exceeded_pairs, empty_waitlist, [exceeded_before]]).astype(float)
-        return violations @ self.violations_of_actions_numpy == 0
+        feasible = violations @ self.violations_of_actions_numpy == 0
+        if self.ends_only_without_feasible_booking:
+            feasible[self.end_of_period_action] = not feasible[:self.end_of_period_action].any()
+        return feasible
 
     def _book(self, states, actions):
         """The states after the booking actions and their atomic costs. The slots of an action fill the
