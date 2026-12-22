@@ -1,0 +1,4 @@
+--name one_network --version one
+--name one_larger_network --version one --units 1024
+--name two_networks --version two
+--name theorem2 --version theorem2 --interval 6
