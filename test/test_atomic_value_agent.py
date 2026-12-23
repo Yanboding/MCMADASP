@@ -9,7 +9,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 torch = pytest.importorskip("torch")
 
 from decision_maker.atomic_value_agent import AtomicValueAgent
-from decision_maker.greedy_simulation import (GREEDY, finished_periods, next_values, simulated_branches,
+from decision_maker.greedy_simulation import (GREEDY, costs_to_go, finished_periods, next_units, simulated_branches,
                                               simulated_paths, states_after)
 from experiments import get_config_by_type
 from metaheuristic_algorithm.ppo_solver import network_coefficients
@@ -141,14 +141,13 @@ def test_branches_follow_the_policy_after_their_first_atomic_action_until_they_m
     actions = np.full((4, 3), GREEDY)
     actions[:, 1] = agent.end_of_period_action
     actions[:, 2] = [np.flatnonzero(feasible)[-2] for feasible in agent._feasible(states).numpy()]
-    totals, number, first_states, costs = simulated_branches(
+    totals, number, first_states = simulated_branches(
         agent.rows(states), begin, actions, borders, arrivals, likelihood_ratios, agent.compiled(agent.policy_network),
         agent.problem)
     assert np.all(np.diff(number) >= 0) and set(number) <= {0, 1, 2, 3}
     for n, state in enumerate(states):
         found = np.concatenate([np.repeat(agent.rows(state[None])[None], 3, axis=1), first_states[number == n]])
-        found_costs, branches = np.concatenate([totals[n][None], costs[number == n]]), []
-        periods = slice(begin[n], begin[n] + len(found))
+        periods, branches = slice(begin[n], begin[n] + len(found)), []
         for action in actions[n]:
             following, cost = state, 0.0
             if action != GREEDY and action != agent.end_of_period_action:
@@ -169,9 +168,8 @@ def test_branches_follow_the_policy_after_their_first_atomic_action_until_they_m
         assert not any(meet[:-1]) and (meet[-1] or periods.stop == 40)
         for branch, (later_costs, later_states) in enumerate(branches):
             np.testing.assert_array_equal(agent.tensors(found[:, branch]).numpy(), later_states[:-1].numpy())
-            weighted = likelihood_ratios[periods] * later_costs
-            np.testing.assert_allclose(found_costs[:, branch],
-                                       np.cumsum(weighted[::-1])[::-1] / likelihood_ratios[periods], rtol=1e-5)
+            np.testing.assert_allclose(totals[n, branch], likelihood_ratios[periods] @ later_costs /
+                                       likelihood_ratios[begin[n]], rtol=1e-5)
     assert len(number)
 
 
@@ -184,34 +182,44 @@ def test_states_after_atomic_actions(env):
     np.testing.assert_array_equal(agent.tensors(after).numpy(), torch.stack(path).numpy())
 
 
-def costs_to_go(agent, value_network, states, actions, arrival_vectors):
-    """Equation (2) for the atomic action actions[n] at every row states[n]."""
-    costs, ends = finished_periods(states, actions, agent.compiled(agent.policy_network), agent.problem)
-    return costs + next_values(ends, arrival_vectors, agent.compiled(value_network), agent.problem)
+def feasible_costs_to_go(agent, value_network, states, arrival_vectors):
+    """Equation (2) for every feasible atomic action of the rows, and zero for the others."""
+    return costs_to_go(states, agent._feasible(agent.tensors(states)).numpy(), arrival_vectors,
+                       agent.compiled(agent.policy_network), agent.compiled(value_network), agent.problem)
+
+
+def greedy_costs_to_go(agent, value_network, states, arrival_vectors):
+    """Equation (2) for the atomic action of the policy at every row."""
+    costs, ends = finished_periods(states, agent.compiled(agent.policy_network), agent.problem)
+    network = agent.compiled(value_network)
+    return (costs + next_units(ends, arrival_vectors, network, agent.problem) @ network.outputs[0]
+            + agent.discount_factor * network.constants[0])
 
 
 def test_costs_to_go_add_the_expected_value_at_the_next_period_to_the_cost_of_the_period(env):
     agent = make_agent(env)
     value_network = random_value_network(env)
     states = initial_states(env, 4)
-    n, actions = np.nonzero(agent._feasible(states).numpy())
-    n, actions = np.append(n, np.arange(4)), np.append(actions, np.full(4, GREEDY))
+    feasible = agent._feasible(states).numpy()
     arrival_vectors = agent.arrival_vectors(np.random.default_rng(0))
-    found = costs_to_go(agent, value_network, agent.rows(states)[n], actions, arrival_vectors)
-    for state, action, cost_to_go in zip(states[n], actions, found):
-        cost = 0.0
+    found = feasible_costs_to_go(agent, value_network, agent.rows(states), arrival_vectors)
+    assert np.all(found[~feasible] == 0)
+    np.testing.assert_allclose(greedy_costs_to_go(agent, value_network, agent.rows(states), arrival_vectors),
+                               [row[agent._selected_action(state.numpy())] for row, state in zip(found, states)],
+                               rtol=1e-6)
+    for n, action in np.argwhere(feasible):
+        state = states[n]
         if action == agent.end_of_period_action:
             cost = float(agent.postponing_costs @ state[-env.num_types:])
             state = agent._next_period_states(state[None])[0]
         else:
-            if action != GREEDY:
-                state, cost = (part[0] for part in agent._book(state[None], torch.tensor([action])))
+            state, cost = (part[0] for part in agent._book(state[None], torch.tensor([action])))
             costs, next_states = periods_of_solve(agent, state, np.zeros((1, env.num_types)))
             cost, state = float(cost) + costs[0], next_states[0]
         next_states = state.repeat(len(arrival_vectors), 1)
         next_states[:, -env.num_types:] += torch.from_numpy(arrival_vectors)
         expected = cost + env.discount_factor * float(value_network(next_states).mean())
-        np.testing.assert_allclose(cost_to_go, expected, rtol=1e-5, atol=1e-2)
+        np.testing.assert_allclose(found[n, action], expected, rtol=1e-5, atol=1e-2)
 
 
 def test_action_values_and_their_gradient_are_those_of_equation_1(env):
@@ -248,9 +256,9 @@ def test_solve_with_value_coefficients_selects_the_lowest_cost_to_go(env):
         selected, total = np.zeros_like(decision), 0.0
         while True:
             feasible = np.flatnonzero(agent._feasible(state[None])[0].numpy())
-            rows = np.repeat(agent.rows(state[None]), len(feasible), axis=0)
-            costs = costs_to_go(greedy, random_value_network(env), rows, feasible, agent.look_ahead[0])
-            action = feasible[costs.argmin()]
+            costs = feasible_costs_to_go(greedy, random_value_network(env), agent.rows(state[None]),
+                                         agent.look_ahead[0])[0]
+            action = feasible[costs[feasible].argmin()]
             if action == agent.end_of_period_action:
                 break
             selected[divmod(action, env.num_types)] += 1

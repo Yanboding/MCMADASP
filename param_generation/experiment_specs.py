@@ -57,8 +57,10 @@ DEFAULT_ATOMIC_COUPLED_ROLLOUTS_AGENT_ARGS = {
         'heldout_path_number': 65536,
         'max_iterations': 100,
         'max_iterations_without_update': 10,
+        # The steps from psi_b to psi' whose policies are followed on the held-out paths.
+        'steps': [1, 0.5, 0.25],
         'value_epochs': 4,
-        'policy_epochs': 10,
+        'policy_epochs': 30,
         'batch_size': 512,
         'value_learning_rate': 0.0005,
         'policy_learning_rate': 0.003,

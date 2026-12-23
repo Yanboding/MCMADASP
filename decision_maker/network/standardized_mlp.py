@@ -19,5 +19,12 @@ class StandardizedMLP(MLP):
         self.mean.copy_(states.mean(dim=0))
         self.scale.copy_(states.std(dim=0).clamp(min=1.0))
 
+    def units(self, states):
+        """The outputs of the last hidden layer."""
+        units = (states.float() - self.mean) / self.scale
+        for layer in list(self)[:-1]:
+            units = layer(units)
+        return units
+
     def forward(self, states):
-        return self.unit_cost * super().forward((states.float() - self.mean) / self.scale)
+        return self.unit_cost * self[-1](self.units(states))

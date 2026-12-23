@@ -161,13 +161,12 @@ def states_after(states, steps, network, problem):
 def simulated_branches(states, begin, actions, borders, arrivals, likelihood_ratios, network, problem):
     """Follows the policy from every state states[n] of period begin[n] on one branch for each of the atomic actions
     actions[n], with the same arrivals, until the branches meet or their path ends. Returns the costs of the branches
-    of every state, and for every later period, state by state, the number n, the first states of the branches and
-    their costs from the period until they meet."""
+    of every state, and for every later period, state by state, the number n and the first states of the branches."""
     end, branches = borders[np.searchsorted(borders, begin, side='right')], actions.shape[1]
     first = np.cumsum(end - begin) - (end - begin)
     number = np.full(np.sum(end - begin), -1)
     first_states = np.empty((len(number), branches, states.shape[1]), np.int16)
-    costs = np.empty((len(number), branches))
+    costs = np.zeros((len(states), branches))
     order = np.random.permutation(len(states))
     for q in numba.prange(len(states)):
         n = order[q]
@@ -178,41 +177,62 @@ def simulated_branches(states, begin, actions, borders, arrivals, likelihood_rat
             first_states[t + shift] = current
             for b in range(branches):
                 action = actions[n, b] if t == begin[n] else GREEDY
-                costs[t + shift, b] = finish_period(current[b], action, network, problem)[0]
+                cost, _ = finish_period(current[b], action, network, problem)
+                costs[n, b] += likelihood_ratios[t] / likelihood_ratios[begin[n]] * cost
                 start_period(current[b], arrivals[t])
             if np.all(current == current[0]):
                 break
-        for t in range(t - 1, begin[n] - 1, -1):
-            costs[t + shift] += likelihood_ratios[t + 1] / likelihood_ratios[t] * costs[t + shift + 1]
     number[first] = -1
     later = np.flatnonzero(number >= 0)
-    return costs[first], number[later], first_states[later], costs[later]
+    return costs, number[later], first_states[later]
 
 
-def finished_periods(states, actions, network, problem):
-    """Follows the branch of every atomic action of actions from its state in states until the period ends. Returns the
-    costs of the branches and the states at their ends."""
-    rows, first_actions = states.reshape(-1, states.shape[-1]), actions.flatten()
+def finished_periods(states, network, problem):
+    """Follows the policy from every state until the period ends. Returns the costs and the states at the ends."""
+    rows = states.reshape(-1, states.shape[-1])
     costs, ends = np.empty(len(rows), np.float32), np.empty_like(rows)
     for n in numba.prange(len(rows)):
         state = rows[n].astype(np.float32)
-        costs[n], _ = finish_period(state, first_actions[n], network, problem)
+        costs[n], _ = finish_period(state, GREEDY, network, problem)
         ends[n] = state
-    return costs.reshape(actions.shape), ends.reshape(states.shape)
+    return costs.reshape(states.shape[:-1]), ends.reshape(states.shape)
 
 
-def next_values(ends, arrival_vectors, value_network, problem):
-    """The discounted mean of the value network over the arrival vectors at the first state of the next period, for
-    every state in ends, at the end of a period."""
-    rows, horizon = ends.reshape(-1, ends.shape[-1]), len(problem.overtime_costs)
-    values, changes = np.empty(len(rows), np.float32), arrival_vectors @ value_network.waiting
+def next_value(state, changes, value_network, problem):
+    """The discounted mean of the value network at the first state of the next period, from the state at the end of a
+    period. changes: the change of the inputs of the units by every arrival vector."""
+    horizon, value = len(problem.overtime_costs), 0.0
+    units = units_at(state[1:horizon], state[horizon:], value_network, problem)
+    for j in range(len(changes)):
+        value += value_after(units, changes[j], value_network.outputs[0])
+    return problem.discount_factor * (value / len(changes) + value_network.constants[0])
+
+
+def next_units(ends, arrival_vectors, value_network, problem):
+    """The discounted means of the outputs of the hidden units of the value network at the first state of the next
+    period, for every state in ends."""
+    horizon, rows = len(problem.overtime_costs), ends.reshape(-1, ends.shape[-1])
+    means, changes = np.zeros((len(rows), len(value_network.bias)), np.float32), arrival_vectors @ value_network.waiting
     for n in numba.prange(len(rows)):
-        state, value = rows[n].astype(np.float32), 0.0
-        units = units_at(state[1:horizon], state[horizon:], value_network, problem)
+        slots, waiting = rows[n, 1:horizon].astype(np.float32), rows[n, horizon:].astype(np.float32)
+        units = units_at(slots, waiting, value_network, problem)
         for j in range(len(changes)):
-            value += value_after(units, changes[j], value_network.outputs[0])
-        values[n] = problem.discount_factor * (value / len(changes) + value_network.constants[0])
-    return values.reshape(ends.shape[:-1])
+            for m in range(len(units)):
+                means[n, m] += max(units[m] + changes[j, m], np.float32(0))
+        means[n] *= problem.discount_factor / len(changes)
+    return means.reshape(ends.shape[:-1] + (-1,))
+
+
+def costs_to_go(states, feasible, arrival_vectors, network, value_network, problem):
+    """Equation (2): the cost of the branch until the period ends plus the value after it for every feasible atomic
+    action of the states, and zero for the others."""
+    values, changes = np.zeros(feasible.shape, np.float32), arrival_vectors @ value_network.waiting
+    for n in numba.prange(len(states)):
+        for action in np.flatnonzero(feasible[n]):
+            state = states[n].astype(np.float32)
+            cost, _ = finish_period(state, action, network, problem)
+            values[n, action] = cost + next_value(state, changes, value_network, problem)
+    return values
 
 
 def action_values(states, feasible, network, problem):
@@ -293,7 +313,9 @@ simulated_paths = numba.njit(simulated_paths, parallel=True, error_model='numpy'
 states_after = numba.njit(states_after, parallel=True, error_model='numpy', cache=True)
 simulated_branches = numba.njit(simulated_branches, parallel=True, error_model='numpy', cache=True)
 finished_periods = numba.njit(finished_periods, parallel=True, error_model='numpy', cache=True)
-next_values = numba.njit(next_values, parallel=True, error_model='numpy', cache=True)
+next_value = numba.njit(next_value, error_model='numpy', cache=True)
+next_units = numba.njit(next_units, parallel=True, fastmath=True, error_model='numpy', cache=True)
+costs_to_go = numba.njit(costs_to_go, parallel=True, error_model='numpy', cache=True)
 action_values = numba.njit(action_values, parallel=True, error_model='numpy', cache=True)
 network_arrays = numba.njit(network_arrays, cache=True)
 action_value_gradients = numba.njit(action_value_gradients, parallel=True, fastmath=True, error_model='numpy',

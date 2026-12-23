@@ -3,8 +3,8 @@ import numpy as np
 import torch
 
 from decision_maker.atomic_action_agent import _POLICY_NETWORK_STREAM, _VALUE_NETWORK_STREAM, AtomicActionAgent
-from decision_maker.greedy_simulation import (Network, action_value_gradients, action_values, finished_periods,
-                                              next_values, problem_arrays, simulated_paths)
+from decision_maker.greedy_simulation import (Network, action_value_gradients, action_values, costs_to_go,
+                                              problem_arrays, simulated_paths)
 from decision_maker.network import state_feature_size
 from decision_maker.network.standardized_mlp import StandardizedMLP
 from importance_sampling import Terminal
@@ -119,32 +119,31 @@ class AtomicValueAgent(AtomicActionAgent):
         def draw_scenarios(iteration):
             return self.scenarios(sample_path_proposal, iteration, initial_state_sampler(iteration, sample_path_number))
 
-        # The held-out scenarios have the number 0 and initial states that no iteration takes.
-        block_after_training = int(np.ceil((max_iterations + 1) * sample_path_number / heldout_path_number))
-        heldout_scenarios = self.scenarios(sample_path_proposal, 0,
-                                           initial_state_sampler(block_after_training, heldout_path_number))
+        # No iteration has the number or the initial states of the held-out or the other scenarios.
+        block = int(np.ceil((max_iterations + 1) * sample_path_number / heldout_path_number))
+        heldout_scenarios = self.scenarios(sample_path_proposal, 0, initial_state_sampler(block, heldout_path_number))
+        other_scenarios = self.scenarios(sample_path_proposal, max_iterations + 1,
+                                         initial_state_sampler(block + 1, heldout_path_number))
         update_threads = update_threads or available_threads()
         numba.set_num_threads(min(update_threads, numba.config.NUMBA_NUM_THREADS))
         solver = CoupledRolloutSolver(self)
         return _with_update_threads(lambda: solver.solve(
-            draw_scenarios, heldout_scenarios, sampling_interval, branch_interval, max_iterations, **settings),
-            update_threads)
+            draw_scenarios, heldout_scenarios, other_scenarios, sampling_interval, branch_interval, max_iterations,
+            **settings), update_threads)
 
     def _selected_action(self, state):
         """The atomic action with the lowest Q_psi of equation (1) or, with value_coefficients, the lowest G_theta of
         equation (2). The first output of the policy network at the next state is the value after a booking, and its
         second output at the state the value after the end of the period."""
-        states, actions = torch.from_numpy(state)[None, :], np.flatnonzero(self._feasible_state(state))
+        states, feasible = torch.from_numpy(state)[None, :], self._feasible_state(state)
+        actions = np.flatnonzero(feasible)
         if self.look_ahead is None:
             next_states, costs = self._book(states, actions[:-1])
             values = torch.cat([
                 costs + self.policy_network(next_states)[:, 0],
                 states[:, -self.env.num_types:] @ self.postponing_costs + self.policy_network(states)[:, 1]])
         else:
-            arrival_vectors, policy, value = self.look_ahead
-            costs, ends = finished_periods(np.repeat(self.rows(states), len(actions), axis=0), actions, policy,
-                                           self.problem)
-            values = costs + next_values(ends, arrival_vectors, value, self.problem)
+            values = costs_to_go(self.rows(states), feasible[None], *self.look_ahead, self.problem)[0, actions]
         return int(actions[values.argmin()])
 
     def action_values(self, network, rows, feasible):
