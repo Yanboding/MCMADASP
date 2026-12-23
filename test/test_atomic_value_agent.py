@@ -141,13 +141,14 @@ def test_branches_follow_the_policy_after_their_first_atomic_action_until_they_m
     actions = np.full((4, 3), GREEDY)
     actions[:, 1] = agent.end_of_period_action
     actions[:, 2] = [np.flatnonzero(feasible)[-2] for feasible in agent._feasible(states).numpy()]
-    totals, number, first_states = simulated_branches(
+    totals, number, first_states, costs = simulated_branches(
         agent.rows(states), begin, actions, borders, arrivals, likelihood_ratios, agent.compiled(agent.policy_network),
         agent.problem)
     assert np.all(np.diff(number) >= 0) and set(number) <= {0, 1, 2, 3}
     for n, state in enumerate(states):
         found = np.concatenate([np.repeat(agent.rows(state[None])[None], 3, axis=1), first_states[number == n]])
-        periods, branches = slice(begin[n], begin[n] + len(found)), []
+        found_costs, branches = np.concatenate([totals[n][None], costs[number == n]]), []
+        periods = slice(begin[n], begin[n] + len(found))
         for action in actions[n]:
             following, cost = state, 0.0
             if action != GREEDY and action != agent.end_of_period_action:
@@ -168,8 +169,9 @@ def test_branches_follow_the_policy_after_their_first_atomic_action_until_they_m
         assert not any(meet[:-1]) and (meet[-1] or periods.stop == 40)
         for branch, (later_costs, later_states) in enumerate(branches):
             np.testing.assert_array_equal(agent.tensors(found[:, branch]).numpy(), later_states[:-1].numpy())
-            np.testing.assert_allclose(totals[n, branch], likelihood_ratios[periods] @ later_costs /
-                                       likelihood_ratios[begin[n]], rtol=1e-5)
+            weighted = likelihood_ratios[periods] * later_costs
+            np.testing.assert_allclose(found_costs[:, branch],
+                                       np.cumsum(weighted[::-1])[::-1] / likelihood_ratios[periods], rtol=1e-5)
     assert len(number)
 
 

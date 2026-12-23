@@ -161,12 +161,13 @@ def states_after(states, steps, network, problem):
 def simulated_branches(states, begin, actions, borders, arrivals, likelihood_ratios, network, problem):
     """Follows the policy from every state states[n] of period begin[n] on one branch for each of the atomic actions
     actions[n], with the same arrivals, until the branches meet or their path ends. Returns the costs of the branches
-    of every state, and for every later period, state by state, the number n and the first states of the branches."""
+    of every state, and for every later period, state by state, the number n, the first states of the branches and
+    their costs from the period until they meet."""
     end, branches = borders[np.searchsorted(borders, begin, side='right')], actions.shape[1]
     first = np.cumsum(end - begin) - (end - begin)
     number = np.full(np.sum(end - begin), -1)
     first_states = np.empty((len(number), branches, states.shape[1]), np.int16)
-    costs = np.zeros((len(states), branches))
+    costs = np.empty((len(number), branches))
     order = np.random.permutation(len(states))
     for q in numba.prange(len(states)):
         n = order[q]
@@ -177,14 +178,15 @@ def simulated_branches(states, begin, actions, borders, arrivals, likelihood_rat
             first_states[t + shift] = current
             for b in range(branches):
                 action = actions[n, b] if t == begin[n] else GREEDY
-                cost, _ = finish_period(current[b], action, network, problem)
-                costs[n, b] += likelihood_ratios[t] / likelihood_ratios[begin[n]] * cost
+                costs[t + shift, b] = finish_period(current[b], action, network, problem)[0]
                 start_period(current[b], arrivals[t])
             if np.all(current == current[0]):
                 break
+        for t in range(t - 1, begin[n] - 1, -1):
+            costs[t + shift] += likelihood_ratios[t + 1] / likelihood_ratios[t] * costs[t + shift + 1]
     number[first] = -1
     later = np.flatnonzero(number >= 0)
-    return costs, number[later], first_states[later]
+    return costs[first], number[later], first_states[later], costs[later]
 
 
 def finished_periods(states, network, problem):
