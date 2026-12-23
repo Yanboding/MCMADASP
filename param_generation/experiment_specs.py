@@ -42,32 +42,37 @@ DEFAULT_ATOMIC_PPO_AGENT_ARGS = {
 # update_threads=None, all available cores.
 OPTIONAL_ATOMIC_PPO_AGENT_ARGS = ('scenarios', 'penalty', 'arrival_expectation', 'update_threads')
 
-# Starting values of atomic policy training by rollout policy iteration with a candidate set (PPOCandidateSolver).
-DEFAULT_ATOMIC_PPO_CANDIDATE_AGENT_ARGS = {
-    'agent_name': 'atomic_ppo_candidate',
+# Starting values of atomic policy training by policy iteration with coupled rollouts (CoupledRolloutSolver).
+DEFAULT_ATOMIC_COUPLED_ROLLOUTS_AGENT_ARGS = {
+    'agent_name': 'atomic_coupled_rollouts',
     'agent_args': {
         # None is replaced by the geometric proposal with the discount factor of the environment.
         'sample_path_length_proposal': None,
-        'policy_network_spec': {'hidden_sizes': [64, 64], 'activation': 'tanh'},
-        # Every sampling_interval-th booking step of a sample path is a sampled state. No starting value: the
-        # branches of an iteration grow with sample_path_number / sampling_interval, so --agent-args must give it.
+        'policy_network_spec': {'hidden_sizes': [512], 'activation': 'relu'},
+        # Every sampling_interval-th atomic state of the sample paths is a sampled state. No starting value: the
+        # rollouts of an iteration grow with sample_path_number / sampling_interval, so --agent-args must give it.
         'sampling_interval': None,
-        'heldout_path_number': 256,
-        'max_iterations': 400,
+        # The branches start from every branch_interval-th sampled state.
+        'branch_interval': 20,
+        'heldout_path_number': 65536,
+        'max_iterations': 100,
+        'max_iterations_without_update': 10,
+        'value_epochs': 4,
         'policy_epochs': 10,
-        'batch_size': 4096,
-        'policy_learning_rate': 0.0003,
-        'checkpoint_every': 10,
+        'batch_size': 512,
+        'value_learning_rate': 0.0005,
+        'policy_learning_rate': 0.003,
         'seed': 0,
     },
 }
 
-OPTIONAL_ATOMIC_PPO_CANDIDATE_AGENT_ARGS = ('workers', 'update_threads', 'policy_step')
+OPTIONAL_ATOMIC_COUPLED_ROLLOUTS_AGENT_ARGS = ('update_threads',)
 
 # The starting values and the optional fields of an atomic policy training, by the method of train --method.
 ATOMIC_TRAINING_AGENT_ARGS = {
     'atomic_ppo': (DEFAULT_ATOMIC_PPO_AGENT_ARGS, OPTIONAL_ATOMIC_PPO_AGENT_ARGS),
-    'atomic_ppo_candidate': (DEFAULT_ATOMIC_PPO_CANDIDATE_AGENT_ARGS, OPTIONAL_ATOMIC_PPO_CANDIDATE_AGENT_ARGS),
+    'atomic_coupled_rollouts': (DEFAULT_ATOMIC_COUPLED_ROLLOUTS_AGENT_ARGS,
+                                OPTIONAL_ATOMIC_COUPLED_ROLLOUTS_AGENT_ARGS),
 }
 
 

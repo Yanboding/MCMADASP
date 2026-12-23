@@ -537,9 +537,9 @@ def _deep_merge(target, updates):
 
 def atomic_policy_training_agent_args(env_args, overrides=None, method='atomic_ppo'):
     """The agent_args of an atomic policy training record of the method (atomic_ppo: PPO with a value function
-    approximation, atomic_ppo_candidate: rollout policy
-    iteration with a candidate set): the starting values, with the given overrides of the inner agent_args merged
-    in. An optional field of the method is in the record only when the overrides give it."""
+    approximation, atomic_coupled_rollouts: policy iteration with coupled rollouts): the starting values, with the
+    given overrides of the inner agent_args merged in. An optional field of the method is in the record only when the
+    overrides give it."""
     defaults, optional = ATOMIC_TRAINING_AGENT_ARGS[method]
     agent_args = copy.deepcopy(defaults)
     inner = agent_args['agent_args']
@@ -553,11 +553,12 @@ def atomic_policy_training_agent_args(env_args, overrides=None, method='atomic_p
     check_policy_network_spec(inner['policy_network_spec'])
     if 'value_network_spec' in inner:
         check_value_network_spec(inner['value_network_spec'])
-    if method == 'atomic_ppo_candidate':
-        if not isinstance(inner['sampling_interval'], int) or inner['sampling_interval'] < 1:
-            raise ValueError("atomic_ppo_candidate needs sampling_interval in --agent-args, a positive integer: every "
-                             "sampling_interval-th booking step of a sample path is a sampled state, so the branches "
-                             "of an iteration grow with sample_path_number / sampling_interval.")
+    if method == 'atomic_coupled_rollouts':
+        intervals = inner['sampling_interval'], inner['branch_interval']
+        if not all(isinstance(interval, int) and interval >= 1 for interval in intervals):
+            raise ValueError("atomic_coupled_rollouts needs positive integers in --agent-args: every "
+                             "sampling_interval-th atomic state of the sample paths is a sampled state, and the "
+                             "branches start from every branch_interval-th sampled state.")
     if inner['sample_path_length_proposal'] is None:
         inner['sample_path_length_proposal'] = {
             'type': 'geometric', 'discount_factor_proposal': env_args['discount_factor']}
@@ -574,9 +575,9 @@ def generate_atomic_policy_training_env(
     agent_args=None,
     method='atomic_ppo',
 ):
-    """Emit run.py records that train the atomic policy of every environment by PPO (method atomic_ppo) or by
-    rollout policy iteration with a candidate set
-    (method atomic_ppo_candidate). The record keeps the structure and the uid of the penalty-training record.
+    """Emit run.py records that train the atomic policy of every environment by PPO (method atomic_ppo) or by policy
+    iteration with coupled rollouts (method atomic_coupled_rollouts). The record keeps the structure and the uid of
+    the penalty-training record.
     sample_path_number is the number of scenarios of one iteration, and agent_args overrides the starting values of
     the training."""
     init_state_mode, normalized_init_state = _normalize_penalty_training_init_state(

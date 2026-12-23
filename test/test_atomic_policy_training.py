@@ -13,6 +13,7 @@ import pytest
 torch = pytest.importorskip("torch")
 
 from decision_maker import MyopicAgent
+from decision_maker.atomic_value_agent import AtomicValueAgent
 from experiments import get_config_by_type
 from param_generation import cli, datasets
 from param_generation.caching import training_uid
@@ -639,111 +640,84 @@ def test_generation_rejects_an_unknown_activation(tmp_path, spec):
     assert not (tmp_path / 'train.dat').exists()
 
 
-# ----- generate_params train --method atomic_ppo_candidate, and run.py -----
+# ----- generate_params train --method atomic_coupled_rollouts, and run.py -----
 
-CANDIDATE_STATE_KEYS = {'uid', 'record', 'policy_coefficients', 'iteration', 'finished', 'log', 'rng_state',
-                        'iteration_coefficients'}
-CANDIDATE_AGENT_ARGS_KEYS = {'sample_path_length_proposal', 'policy_network_spec', 'sampling_interval',
-                             'heldout_path_number', 'max_iterations', 'policy_epochs', 'batch_size',
-                             'policy_learning_rate', 'checkpoint_every', 'seed'}
-SMALL_CANDIDATE_AGENT_ARGS = {
+COUPLED_STATE_KEYS = {'uid', 'record', 'policy_coefficients', 'value_coefficients', 'iteration', 'finished', 'log',
+                      'iteration_coefficients'}
+SMALL_COUPLED_AGENT_ARGS = {
     'sample_path_length_proposal': {'type': 'geometric', 'discount_factor_proposal': 0.5},
     'policy_network_spec': {'hidden_sizes': [8]},
     'sampling_interval': 2,
+    'branch_interval': 1,
     'heldout_path_number': 4,
     'max_iterations': 3,
     'policy_epochs': 1,
     'batch_size': 64,
-    'checkpoint_every': 1,
-    'workers': 1,
+    'update_threads': 1,
 }
 
 
-def candidate_commands(tmp_path, *extra, agent_args=None, dat='train.dat'):
-    argv = ['train', EXPERIMENT, '--method', 'atomic_ppo_candidate', '--dat', str(tmp_path / dat), *extra]
-    if agent_args is not None:
-        argv += ['--agent-args', json.dumps(agent_args)]
-    return cli.main(argv)
+def coupled_commands(tmp_path, *extra, agent_args=None):
+    return cli.main(['train', EXPERIMENT, '--method', 'atomic_coupled_rollouts', '--dat', str(tmp_path / 'train.dat'),
+                     '--agent-args', json.dumps(agent_args), *extra])
 
 
-def small_candidate_record(tmp_path, *extra, agent_args=SMALL_CANDIDATE_AGENT_ARGS):
-    record, = candidate_commands(tmp_path, '--variants', '6', '--sample-path-number', '4', *extra,
-                                 agent_args=agent_args)
+def small_coupled_record(tmp_path, agent_args=SMALL_COUPLED_AGENT_ARGS):
+    record, = coupled_commands(tmp_path, '--variants', '6', '--sample-path-number', '4', agent_args=agent_args)
     return json.loads(json.dumps(record))
 
 
-def test_candidate_training_record_has_the_keys_and_the_starting_values_of_the_spec(tmp_path):
-    records = candidate_commands(tmp_path, agent_args={'sampling_interval': 90})
+def test_coupled_training_record_has_the_keys_and_the_starting_values_of_the_spec(tmp_path):
+    records = coupled_commands(tmp_path, agent_args={'sampling_interval': 14})
     assert [record['mutate_val'] for record in records] == [6, 7, 8]
     assert len({record['uid'] for record in records}) == 3
     for record in records:
         assert set(record) == RECORD_KEYS
         assert record['atomic_policy_training'] is True
-        assert record['sample_path_number'] == 256
-        assert record['agent_args']['agent_name'] == 'atomic_ppo_candidate'
-        assert record['agent_args']['agent_args'] == {
+        assert record['agent_args'] == {'agent_name': 'atomic_coupled_rollouts', 'agent_args': {
             'sample_path_length_proposal': {'type': 'geometric', 'discount_factor_proposal': 0.99},
-            'policy_network_spec': {'hidden_sizes': [64, 64], 'activation': 'tanh'},
-            'sampling_interval': 90,
-            'heldout_path_number': 256,
-            'max_iterations': 400,
+            'policy_network_spec': {'hidden_sizes': [512], 'activation': 'relu'},
+            'sampling_interval': 14,
+            'branch_interval': 20,
+            'heldout_path_number': 65536,
+            'max_iterations': 100,
+            'max_iterations_without_update': 10,
+            'value_epochs': 4,
             'policy_epochs': 10,
-            'batch_size': 4096,
-            'policy_learning_rate': 0.0003,
-            'checkpoint_every': 10,
+            'batch_size': 512,
+            'value_learning_rate': 0.0005,
+            'policy_learning_rate': 0.003,
             'seed': 0,
-        }
-    assert len((tmp_path / 'train.dat').read_text().splitlines()) == 3
+        }}
 
 
-def test_candidate_record_is_the_same_for_the_same_agent_args(tmp_path):
-    base = small_candidate_record(tmp_path)
-    assert set(base['agent_args']['agent_args']) == CANDIDATE_AGENT_ARGS_KEYS | {'workers'}
-    assert small_candidate_record(tmp_path)['uid'] == base['uid']
+@pytest.mark.parametrize('field, value', [
+    ('sampling_interval', None), ('sampling_interval', 0), ('branch_interval', 0)])
+def test_coupled_agent_args_need_positive_intervals(tmp_path, field, value):
+    with pytest.raises(ValueError, match=field):
+        small_coupled_record(tmp_path, {**SMALL_COUPLED_AGENT_ARGS, field: value})
 
 
-def test_a_candidate_record_holds_its_step_and_trains_with_it(tmp_path, forbid_gurobi):
-    agent_args = {**SMALL_CANDIDATE_AGENT_ARGS, 'policy_step': 0.5}
-    record = small_candidate_record(tmp_path, agent_args=agent_args)
-    assert set(record['agent_args']['agent_args']) == CANDIDATE_AGENT_ARGS_KEYS | {'workers', 'policy_step'}
-    assert record['agent_args']['agent_args']['policy_step'] == 0.5
-    assert small_candidate_record(tmp_path, agent_args={**agent_args, 'policy_step': 1.0})['uid'] != record['uid']
-    run_record(record)
-    saved = read_policy_file(tmp_path, record)
-    assert (saved['iteration'], saved['finished']) == (3, True)
-    assert all(row['step'] <= 0.5 for row in saved['log'])
-
-
-@pytest.mark.parametrize('overrides, message', [
-    ({'sampling_interval': None}, 'sampling_interval'),   # the record has no default: --agent-args must give it
-    ({'sampling_interval': 0}, 'sampling_interval'),
-])
-def test_candidate_agent_args_need_a_positive_sampling_interval(tmp_path, overrides, message):
-    with pytest.raises(ValueError, match=message):
-        small_candidate_record(tmp_path, agent_args={**SMALL_CANDIDATE_AGENT_ARGS, **overrides})
-
-
-@pytest.mark.parametrize('field', ['patience', 'initial_greedy_probability', 'clip_parameter', 'value_network_spec',
-                                   'penalty', 'objective'])
-def test_candidate_agent_args_reject_the_fields_of_the_other_trainings(tmp_path, field):
+@pytest.mark.parametrize('field', ['clip_parameter', 'value_network_spec', 'penalty', 'workers'])
+def test_coupled_agent_args_reject_the_fields_of_the_other_trainings(tmp_path, field):
     with pytest.raises(ValueError, match='unknown atomic policy training agent_args'):
-        small_candidate_record(tmp_path, agent_args={**SMALL_CANDIDATE_AGENT_ARGS, field: 1})
+        small_coupled_record(tmp_path, {**SMALL_COUPLED_AGENT_ARGS, field: 1})
 
 
-def test_candidate_training_record_runs_without_gurobi_and_is_continued(tmp_path, forbid_gurobi, monkeypatch):
-    record = small_candidate_record(tmp_path)
+def test_coupled_training_record_runs_without_gurobi_and_is_continued(tmp_path, forbid_gurobi, monkeypatch):
+    # Every evaluation on the held-out paths gives a lower cost, so every iteration updates the policy and saves it.
+    costs = iter(range(100, 0, -1))
+    monkeypatch.setattr(AtomicValueAgent, 'path_costs', lambda self, *arguments: next(costs) + np.arange(4.0))
+    record = small_coupled_record(tmp_path)
     (tmp_path / 'train.dat').unlink()
     run_record(record)
     files = [str(path.relative_to(tmp_path)) for path in tmp_path.rglob('*') if path.is_file()]
     assert files == [f"experiments/results/{EXPERIMENT}/atomic_policy/{record['uid']}.pkl"]
     saved = read_policy_file(tmp_path, record)
-    assert set(saved) == CANDIDATE_STATE_KEYS
+    assert set(saved) == COUPLED_STATE_KEYS
     assert json.loads(json.dumps(saved['record'])) == record
     assert (saved['iteration'], saved['finished']) == (3, True)
     assert [row['iteration'] for row in saved['log']] == [1, 2, 3]
-    for row in saved['log']:
-        assert np.isfinite([row['policy_cost'], row['heldout_cost'], row['objective']]).all()
-        assert row['sampled_states'] > 0 and row['candidate_pairs'] > 0
 
     policy_file(tmp_path, record).unlink()
 
@@ -763,18 +737,19 @@ def test_candidate_training_record_runs_without_gurobi_and_is_continued(tmp_path
     monkeypatch.setattr(run, 'atomic_pickle_dump', dump)
     run_record(record, job_id='second')
     resumed = read_policy_file(tmp_path, record)
-    assert (resumed['iteration'], resumed['finished']) == (3, True)
-    timings = ('seconds', 'evaluation_seconds', 'update_seconds', 'heldout_seconds')
-    without_seconds = lambda log: [{key: value for key, value in row.items() if key not in timings} for row in log]
-    assert without_seconds(resumed['log']) == without_seconds(saved['log'])
+    for name, value in saved['policy_coefficients'].items():
+        np.testing.assert_array_equal(resumed['policy_coefficients'][name], value)
 
 
-def test_build_policy_agent_loads_the_last_iterate_of_a_candidate_training(tmp_path, forbid_gurobi):
-    record = small_candidate_record(tmp_path)
+def test_build_policy_agent_loads_the_policy_of_a_coupled_training(tmp_path, forbid_gurobi):
+    record = small_coupled_record(tmp_path, {**SMALL_COUPLED_AGENT_ARGS, 'seed': 4})
     run_record(record)
     saved = read_policy_file(tmp_path, record)
     env = get_config_by_type('infinite_custom', args=record['env_args']).env
-    agent = run.build_policy_agent(env, 'atomic_ppo', {
-        'training_experiment_name': record['experiment_name'], 'training_uid': record['uid']})
+    args = {'training_experiment_name': record['experiment_name'], 'training_uid': record['uid']}
+    agent = run.build_policy_agent(env, 'atomic_ppo', args)
     for name, value in saved['policy_coefficients'].items():
         np.testing.assert_array_equal(network_coefficients(agent.policy_network)[name], value)
+    np.testing.assert_array_equal(agent.look_ahead[2].outputs, 100 * saved['value_coefficients']['2.weight'])
+    first = run.build_policy_agent(env, 'atomic_ppo', {**args, 'iteration': 1})
+    assert first.look_ahead is None and first.seed == agent.seed == 4

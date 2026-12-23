@@ -4,7 +4,6 @@ import torch
 from decision_maker import InfiniteRTAgent
 from decision_maker.network import build_policy_network, build_value_network
 from decision_maker.network.affine import AffineNetwork
-from metaheuristic_algorithm.ppo_candidate_solver import PPOCandidateSolver
 from metaheuristic_algorithm.ppo_solver import PPOSolver, feasible_log_probabilities, load_network_coefficients
 
 # Streams of random numbers that one seed gives. Each is used as default_rng([seed, 0, stream]).
@@ -155,6 +154,11 @@ class AtomicActionAgent(InfiniteRTAgent):
 
     # ----- action of a period -----
 
+    def _selected_action(self, state):
+        """The most probable feasible atomic action in the state."""
+        feasible = torch.from_numpy(self._feasible_state(state))[None, :]
+        return int(torch.argmax(self._probabilities(torch.from_numpy(state)[None, :], feasible)[0]))
+
     def solve(self, state, t):
         num_types = self.env.num_types
         current_state = np.concatenate(state).astype(float)
@@ -163,9 +167,7 @@ class AtomicActionAgent(InfiniteRTAgent):
         # No gradient is needed here, and inference mode makes the tensor operations of the policy network cheaper.
         with torch.inference_mode():
             while True:
-                feasible = torch.from_numpy(self._feasible_state(current_state))[None, :]
-                probabilities = self._probabilities(torch.from_numpy(current_state)[None, :], feasible)[0]
-                action = int(torch.argmax(probabilities))
+                action = self._selected_action(current_state)
                 if action == self.end_of_period_action:
                     obj_value += float(self.postponing_costs.numpy() @ current_state[2 * self.env.planning_horizon:])
                     break
@@ -217,26 +219,6 @@ class AtomicActionAgent(InfiniteRTAgent):
             max_iterations=max_iterations,
             clip_parameter=clip_parameter,
             value_epochs=value_epochs,
-            policy_epochs=policy_epochs,
-            batch_size=batch_size,
-            checkpoint=checkpoint,
-            checkpoint_every=checkpoint_every,
-            state=state,
-            verbose=verbose,
-            update_threads=update_threads,
-        )
-
-    def train_candidate(self, sample_path_number, sample_path_proposal, initial_state_sampler, sampling_interval,
-                        heldout_path_number=256, workers=None, max_iterations=400,
-                        policy_epochs=10, batch_size=4096, policy_learning_rate=3e-4, policy_step=1.0, checkpoint=None,
-                        checkpoint_every=10, state=None, verbose=True, update_threads=None):
-        solver = PPOCandidateSolver(self.policy_network, self.discount_factor,
-                                    policy_learning_rate=policy_learning_rate, policy_step=policy_step)
-        return solver.solve(
-            self, int(sample_path_number), sample_path_proposal, initial_state_sampler, int(sampling_interval),
-            heldout_path_number=heldout_path_number,
-            workers=workers,
-            max_iterations=max_iterations,
             policy_epochs=policy_epochs,
             batch_size=batch_size,
             checkpoint=checkpoint,

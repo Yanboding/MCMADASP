@@ -222,6 +222,18 @@ def build_atomic_policy_agent(env, training_experiment_name, training_uid, itera
     else:
         policy_coefficients = saved['policy_coefficients']
     training_agent_args = saved['record']['agent_args']['agent_args']
+    if saved['record']['agent_args']['agent_name'] == 'atomic_coupled_rollouts':
+        import numba
+        from decision_maker.atomic_value_agent import AtomicValueAgent
+        numba.set_num_threads(1)
+        return AtomicValueAgent(
+            env,
+            discount_factor=env.discount_factor,
+            policy_network_spec=training_agent_args['policy_network_spec'],
+            policy_coefficients=policy_coefficients,
+            value_coefficients=saved['value_coefficients'] if iteration is None else None,
+            seed=training_agent_args['seed'],
+        )
     return AtomicActionAgent(
         env,
         discount_factor=env.discount_factor,
@@ -1156,12 +1168,19 @@ def train_atomic_policy_for_env(
     agent_args,
     job_id=None,
 ):
-    """Trains the atomic policy of one environment by PPO (agent_name atomic_ppo) or by rollout policy iteration
-    with a candidate set (agent_name atomic_ppo_candidate). The file <uid>.pkl is the saved policy, the checkpoint and the log. A finished file is
-    skipped and an unfinished one is continued."""
-    # PyTorch is imported here so that every other record type runs without it.
+    """Trains the atomic policy of one environment by PPO (agent_name atomic_ppo) or by policy iteration with coupled
+    rollouts (agent_name atomic_coupled_rollouts). The file <uid>.pkl is the saved policy, the checkpoint and the log.
+    A finished file is skipped and an unfinished one is continued."""
+    # PyTorch is imported here so that every other record type runs without it, and numba is imported only for the
+    # training that uses it.
     import torch
-    from decision_maker.atomic_action_agent import AtomicActionAgent
+    if agent_args['agent_name'] == 'atomic_coupled_rollouts':
+        from decision_maker.atomic_value_agent import AtomicValueAgent as agent_class
+    elif agent_args['agent_name'] == 'atomic_ppo':
+        from decision_maker.atomic_action_agent import AtomicActionAgent as agent_class
+    else:
+        raise ValueError(
+            f"agent_name must be atomic_ppo or atomic_coupled_rollouts, got {agent_args['agent_name']!r}")
     torch.set_num_threads(1)
     output_file = _atomic_policy_file(experiment_name, uid)
     os.makedirs(os.path.dirname(output_file), exist_ok=True)
@@ -1190,7 +1209,10 @@ def train_atomic_policy_for_env(
     _set_sample_path_proposal(inner)
     if 'sample_path_proposal' not in inner:
         raise ValueError("Atomic policy training needs sample_path_length_proposal in agent_args.")
-    agent = AtomicActionAgent(
+    if 'penalty' in inner:
+        # The record's key of the flag is_cv_included is penalty.
+        inner['is_cv_included'] = inner.pop('penalty')
+    agent = agent_class(
         env,
         discount_factor=env.discount_factor,
         policy_network_spec=inner.pop('policy_network_spec'),
@@ -1209,18 +1231,9 @@ def train_atomic_policy_for_env(
         blas_thread_limit = contextlib.nullcontext()
     initial_state_sampler = _atomic_initial_state_sampler(env_args, init_state_mode, init_state, init_state_seed)
     with blas_thread_limit:
-        if agent_args['agent_name'] == 'atomic_ppo_candidate':
-            state = agent.train_candidate(
-                sample_path_number=sample_path_number, initial_state_sampler=initial_state_sampler,
-                checkpoint=checkpoint, state=saved, **inner, **solver_options)
-        elif agent_args['agent_name'] == 'atomic_ppo':
-            state = agent.train(
-                sample_path_number=sample_path_number, initial_state_sampler=initial_state_sampler,
-                # The record's key of this flag is penalty.
-                is_cv_included=inner.pop('penalty', False),
-                checkpoint=checkpoint, state=saved, **inner, **solver_options)
-        else:
-            raise ValueError(f"agent_name must be atomic_ppo or atomic_ppo_candidate, got {agent_args['agent_name']!r}")
+        state = agent.train(
+            sample_path_number=sample_path_number, initial_state_sampler=initial_state_sampler,
+            checkpoint=checkpoint, state=saved, **inner, **solver_options)
     return {'uid': uid, 'record': record, **state}
 
 
