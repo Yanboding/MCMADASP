@@ -109,27 +109,20 @@ class AtomicValueAgent(AtomicActionAgent):
         _, _, costs = simulated_paths(initial_rows, borders, arrivals, self.compiled(policy_network), self.problem)
         return np.add.reduceat(likelihood_ratios * costs, borders[:-1])
 
-    def train(self, sample_path_number, sample_path_proposal, initial_state_sampler, sampling_interval, branch_interval,
-              heldout_path_number, max_iterations=100, update_threads=None, **settings):
+    def train(self, sample_path_number, sample_path_proposal, initial_state_sampler, sampling_interval,
+              max_iterations=100, update_threads=None, **settings):
         """Trains the policy by CoupledRolloutSolver and returns its state. settings: the other arguments of solve."""
-        if min(sampling_interval, branch_interval, heldout_path_number - 1) < 1:
-            raise ValueError(f"sampling_interval and branch_interval must be at least 1 and heldout_path_number at "
-                             f"least 2, got {sampling_interval}, {branch_interval} and {heldout_path_number}.")
+        if sampling_interval < 1:
+            raise ValueError(f"sampling_interval must be at least 1, got {sampling_interval}.")
 
         def draw_scenarios(iteration):
             return self.scenarios(sample_path_proposal, iteration, initial_state_sampler(iteration, sample_path_number))
 
-        # No iteration has the number or the initial states of the held-out or the other scenarios.
-        block = int(np.ceil((max_iterations + 1) * sample_path_number / heldout_path_number))
-        heldout_scenarios = self.scenarios(sample_path_proposal, 0, initial_state_sampler(block, heldout_path_number))
-        other_scenarios = self.scenarios(sample_path_proposal, max_iterations + 1,
-                                         initial_state_sampler(block + 1, heldout_path_number))
         update_threads = update_threads or available_threads()
         numba.set_num_threads(min(update_threads, numba.config.NUMBA_NUM_THREADS))
         solver = CoupledRolloutSolver(self)
-        return _with_update_threads(lambda: solver.solve(
-            draw_scenarios, heldout_scenarios, other_scenarios, sampling_interval, branch_interval, max_iterations,
-            **settings), update_threads)
+        return _with_update_threads(
+            lambda: solver.solve(draw_scenarios, sampling_interval, max_iterations, **settings), update_threads)
 
     def _selected_action(self, state):
         """The atomic action with the lowest Q_psi of equation (1) or, with value_coefficients, the lowest G_theta of
@@ -146,6 +139,7 @@ class AtomicValueAgent(AtomicActionAgent):
             values = costs_to_go(self.rows(states), feasible[None], *self.look_ahead, self.problem)[0, actions]
         return int(actions[values.argmin()])
 
-    def action_values(self, network, rows, feasible):
-        """Q_psi of equation (1) for every feasible atomic action of the states, and zero for the others."""
-        return ActionValues.apply(rows, feasible.numpy(), self.problem, *self.arrays(network))
+    def action_values(self, arrays, rows, feasible):
+        """Q_psi of equation (1) for every feasible atomic action of the states, and zero for the others. arrays: those
+        of the policy network."""
+        return ActionValues.apply(rows, feasible.numpy(), self.problem, *arrays)

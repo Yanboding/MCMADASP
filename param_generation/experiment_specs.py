@@ -52,15 +52,8 @@ DEFAULT_ATOMIC_COUPLED_ROLLOUTS_AGENT_ARGS = {
         # Every sampling_interval-th atomic state of the sample paths is a sampled state. No starting value: the
         # rollouts of an iteration grow with sample_path_number / sampling_interval, so --agent-args must give it.
         'sampling_interval': None,
-        # The branches start from every branch_interval-th sampled state.
-        'branch_interval': 20,
-        'heldout_path_number': 65536,
         'max_iterations': 100,
-        'max_iterations_without_update': 10,
-        # The steps from psi_b to psi' whose policies are followed on the held-out paths.
-        'steps': [1, 0.5, 0.25],
-        'value_epochs': 4,
-        'policy_epochs': 30,
+        'policy_epochs': 10,
         'batch_size': 512,
         'value_learning_rate': 0.0005,
         'policy_learning_rate': 0.003,
@@ -68,9 +61,7 @@ DEFAULT_ATOMIC_COUPLED_ROLLOUTS_AGENT_ARGS = {
     },
 }
 
-OPTIONAL_ATOMIC_COUPLED_ROLLOUTS_AGENT_ARGS = ('update_threads', 'complete_costs', 'kept_data', 'more_gradient_steps',
-                                               'keep_present_action', 'follow_rejected_policy', 'hold_uncovered_states',
-                                               'path_groups')
+OPTIONAL_ATOMIC_COUPLED_ROLLOUTS_AGENT_ARGS = ('update_threads', 'step_rule', 'fit_policy_cost')
 
 # The starting values and the optional fields of an atomic policy training, by the method of train --method.
 ATOMIC_TRAINING_AGENT_ARGS = {

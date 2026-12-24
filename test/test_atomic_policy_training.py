@@ -13,7 +13,6 @@ import pytest
 torch = pytest.importorskip("torch")
 
 from decision_maker import MyopicAgent
-from decision_maker.atomic_value_agent import AtomicValueAgent
 from experiments import get_config_by_type
 from param_generation import cli, datasets
 from param_generation.caching import training_uid
@@ -648,8 +647,6 @@ SMALL_COUPLED_AGENT_ARGS = {
     'sample_path_length_proposal': {'type': 'geometric', 'discount_factor_proposal': 0.5},
     'policy_network_spec': {'hidden_sizes': [8]},
     'sampling_interval': 2,
-    'branch_interval': 1,
-    'heldout_path_number': 4,
     'max_iterations': 3,
     'policy_epochs': 1,
     'batch_size': 64,
@@ -678,13 +675,8 @@ def test_coupled_training_record_has_the_keys_and_the_starting_values_of_the_spe
             'sample_path_length_proposal': {'type': 'geometric', 'discount_factor_proposal': 0.99},
             'policy_network_spec': {'hidden_sizes': [512], 'activation': 'relu'},
             'sampling_interval': 14,
-            'branch_interval': 20,
-            'heldout_path_number': 65536,
             'max_iterations': 100,
-            'max_iterations_without_update': 10,
-            'steps': [1, 0.5, 0.25],
-            'value_epochs': 4,
-            'policy_epochs': 30,
+            'policy_epochs': 10,
             'batch_size': 512,
             'value_learning_rate': 0.0005,
             'policy_learning_rate': 0.003,
@@ -692,11 +684,10 @@ def test_coupled_training_record_has_the_keys_and_the_starting_values_of_the_spe
         }}
 
 
-@pytest.mark.parametrize('field, value', [
-    ('sampling_interval', None), ('sampling_interval', 0), ('branch_interval', 0)])
-def test_coupled_agent_args_need_positive_intervals(tmp_path, field, value):
-    with pytest.raises(ValueError, match=field):
-        small_coupled_record(tmp_path, {**SMALL_COUPLED_AGENT_ARGS, field: value})
+@pytest.mark.parametrize('sampling_interval', [None, 0])
+def test_coupled_agent_args_need_a_positive_sampling_interval(tmp_path, sampling_interval):
+    with pytest.raises(ValueError, match='sampling_interval'):
+        small_coupled_record(tmp_path, {**SMALL_COUPLED_AGENT_ARGS, 'sampling_interval': sampling_interval})
 
 
 @pytest.mark.parametrize('field', ['clip_parameter', 'value_network_spec', 'penalty', 'workers'])
@@ -706,9 +697,6 @@ def test_coupled_agent_args_reject_the_fields_of_the_other_trainings(tmp_path, f
 
 
 def test_coupled_training_record_runs_without_gurobi_and_is_continued(tmp_path, forbid_gurobi, monkeypatch):
-    # Every evaluation on the held-out paths gives a lower cost, so every iteration updates the policy and saves it.
-    costs = iter(range(100, 0, -1))
-    monkeypatch.setattr(AtomicValueAgent, 'path_costs', lambda self, *arguments: next(costs) + np.arange(4.0))
     record = small_coupled_record(tmp_path)
     (tmp_path / 'train.dat').unlink()
     run_record(record)

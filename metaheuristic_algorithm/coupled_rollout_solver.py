@@ -1,27 +1,22 @@
 import copy
 import itertools
 import time
-from statistics import NormalDist
 
 import numpy as np
 import torch
 
-from decision_maker.greedy_simulation import (GREEDY, costs_to_go, finished_periods, next_units, simulated_branches,
-                                              simulated_paths, states_after, upper_costs_to_go)
+from decision_maker.greedy_simulation import (costs_to_go, simulated_branches, simulated_paths, simulated_update,
+                                              states_after)
 from metaheuristic_algorithm.ppo_solver import (_TRAINING_STREAM, _batches, load_network_coefficients,
-                                                mean_and_standard_error, network_coefficients)
+                                                network_coefficients)
 
 
-def state_weights(squares):
-    """The weights of the states in a fit, from the mean squares of their differences. Without them, the few states with
-    the largest differences decide the fit."""
-    return 1 / (squares + np.median(squares))
-
-
-def selection_loss(Q, G, best, feasible):
-    """For every state, an upper bound on how much higher G of the feasible atomic action with the lowest Q is than that
-    of best, one with the lowest G (Elmachtoub and Grigas 2022). It is convex in Q and zero if Q equals G."""
+def selection_loss(Q, G, feasible):
+    """For every state, an upper bound on how much higher G of the feasible atomic action with the lowest Q is than the
+    lowest G, convex in Q (the SPO+ loss of Elmachtoub and Grigas 2022). Only the factor 2 makes Q the mean of G if the
+    errors of G are symmetric."""
     margins = (2 * Q - G).masked_fill(~feasible, torch.inf)
+    best = G.masked_fill(~feasible, torch.inf).argmin(dim=1, keepdim=True)
     return margins.gather(1, best)[:, 0] - margins.min(dim=1).values
 
 
@@ -35,7 +30,6 @@ class CoupledRolloutSolver:
         self.fitted_network = copy.deepcopy(agent.policy_network)
         self.value_network = agent.value_network
         self.rng = None
-        self.share_of_steps = 1
         self.iteration = 0
         self.log = []
         self.iteration_coefficients = []
@@ -53,11 +47,12 @@ class CoupledRolloutSolver:
         self.iteration_coefficients = list(state['iteration_coefficients'])
 
     def sampled_states(self, scenarios, sampling_interval):
-        """Line 3. Follows the policy of psi' on the scenarios and samples every sampling_interval-th atomic step
-        (t, k). Returns the sampled states that have a feasible booking, and their periods t."""
+        """Line 3. Follows the policy of psi_b on the scenarios and samples every sampling_interval-th atomic step
+        (t, k). Returns the sampled states that have a feasible booking, their periods t, and the first state and the
+        cost of every period of the sample paths."""
         initial_states, borders, arrivals, _ = scenarios
-        network, problem = self.agent.compiled(self.fitted_network), self.agent.problem
-        first_states, bookings, _ = simulated_paths(initial_states, borders, arrivals, network, problem)
+        network, problem = self.agent.compiled(self.policy_network), self.agent.problem
+        first_states, bookings, costs = simulated_paths(initial_states, borders, arrivals, network, problem)
         steps = np.argwhere(np.arange(bookings.max() + 1) <= bookings[:, None])
         t, k = steps[self.rng.integers(sampling_interval)::sampling_interval].T
         states = states_after(first_states[t], k, network, problem)
@@ -65,145 +60,133 @@ class CoupledRolloutSolver:
         if not has_booking.any():
             raise ValueError(f"No atomic state with a feasible booking was sampled with sampling_interval "
                              f"{sampling_interval}.")
-        return states[has_booking], t[has_booking]
+        return states[has_booking], t[has_booking], first_states, costs
 
-    def uncovered_states(self, scenarios, sampled_states):
-        """The atomic states with a feasible booking that the policy of psi_b visits on the scenarios in the periods
-        that start outside the range of the sampled states, or a random part of them, at most as many as those."""
-        initial_states, borders, arrivals, _ = scenarios
-        network, problem = self.agent.compiled(self.policy_network), self.agent.problem
-        first_states, bookings, _ = simulated_paths(initial_states, borders, arrivals, network, problem)
-        outside = (first_states > sampled_states.max(axis=0)).any(axis=1)
-        steps = np.argwhere((np.arange(bookings.max() + 1) <= bookings[:, None]) & outside[:, None])
-        if len(steps) > len(sampled_states):
-            steps = steps[self.rng.choice(len(steps), len(sampled_states), replace=False)]
-        t, k = steps.T
-        states = states_after(first_states[t], k, network, problem)
-        return states[self.agent.feasible_bookings(states).any(axis=1)]
-
-    def policy_evaluation(self, scenarios, states, t, branch_interval, path_groups=1):
-        """Line 4. From every branch_interval-th sampled state, follows the policy of psi_b on the branches of its own
-        atomic action, of the end of the period and of a random booking until they meet. Returns, for every period after
-        that of the sampled state, the first states of the branches, their costs until they meet, the weight of the
-        sampled state, and the group of its sample path."""
+    def policy_evaluation(self, scenarios, states, t, path_states, path_costs):
+        """Line 4. Ends the period in every sampled state or books at random there, each with probability 1/2, and then
+        follows the policy of psi_b on the same scenario until this branch meets the sample path. Returns, for every
+        period after that of the sampled state, the number of the branch, the period, the first state of the branch, how
+        much more the branch costs than the path in this period and from it on, and the weight of the branch in line 5.
+        Without the weights, the few branches with the largest differences decide the fit."""
         _, borders, arrivals, likelihood_ratios = scenarios
-        states, t = states[::branch_interval], t[::branch_interval]
         feasible = self.agent.feasible_bookings(states)
-        actions = np.full((len(states), 3), GREEDY)
-        actions[:, 1] = self.agent.end_of_period_action
-        actions[:, 2] = (self.rng.random(feasible.shape) * feasible).argmax(axis=1)
-        G, n, first_states, costs = simulated_branches(states, t, actions, borders, arrivals, likelihood_ratios,
-                                                       self.agent.compiled(self.policy_network), self.agent.problem)
-        paths = np.searchsorted(borders, t, side='right') - 1
-        return first_states, costs, state_weights(G.var(axis=1))[n], paths[n] % path_groups
+        actions = (self.rng.random(feasible.shape) * feasible).argmax(axis=1)
+        actions[self.rng.random(len(states)) < 0.5] = self.agent.end_of_period_action
+        G, n, *periods = simulated_branches(states, t, actions, path_states, path_costs, borders, arrivals,
+                                            likelihood_ratios, self.agent.compiled(self.policy_network),
+                                            self.agent.problem)
+        squares = G ** 2
+        return n, *periods, (1 / (squares + np.median(squares[squares > 0])))[n]
 
-    def fit_value_function(self, first_states, costs, weights, groups, epochs, batch_size, learning_rate,
-                           complete_costs):
-        """Line 5, equation (3). Fits the differences of V_theta between the branches to those of G_theta, equation (2).
-        In the first iteration theta is random. With complete_costs the costs until the branches meet replace G_theta
-        in its gradient steps, otherwise the output coefficients are solved for before the gradient steps too. Every
-        batch takes new arrival vectors, because the error of the same ones would add up over the periods. Returns the
-        output coefficients that solve equation (3), as solve_output_coefficients."""
-        agent, network, weights = self.agent, self.value_network, torch.from_numpy(weights)
-        period_costs, ends = finished_periods(first_states, agent.compiled(self.policy_network), agent.problem)
-
-        def loss(batch):
-            G = costs[batch]
-            if self.iteration > 1 or not complete_costs:
-                compiled = agent.compiled(network)
-                G = period_costs[batch] + next_units(ends[batch], agent.arrival_vectors(self.rng), compiled,
-                                                     agent.problem) @ compiled.outputs[0]
-            V = network(agent.tensors(first_states[batch]))[:, :, 0]
-            return (weights[batch] * (V - torch.from_numpy(G)).var(dim=1, correction=0)).mean()
-
-        if self.iteration == 1 and not complete_costs:
-            self.solve_output_coefficients(first_states, period_costs, ends, weights, groups, batch_size)
-        self._minimize(loss, network, len(costs), epochs, batch_size, learning_rate)
-        return self.solve_output_coefficients(first_states, period_costs, ends, weights, groups, batch_size)
-
-    def solve_output_coefficients(self, first_states, costs, ends, weights, groups, batch_size):
-        """Equation (3) is linear in the output coefficients of V_theta. Gives them the values that solve it for the
-        present hidden units, which many gradient steps only approach. Returns these values and, if there is more than
-        one group of sample paths, those without each group in turn."""
+    def fit_value_function(self, path_states, n, t, first_states, costs, totals, weights, batch_size, learning_rate):
+        """Line 5, equation (3), in one pass over the periods of the branches. Fits how much higher V_theta is at the
+        first state of the branch than at that of the sample path, to how much more the branch costs in the period plus
+        the discounted difference of V_theta at the next first states. In the first iteration theta is random, so the
+        difference of the simulated costs from the next period on, in totals, takes the place of that of V_theta."""
         agent, network = self.agent, self.value_network
-        compiled, size, number = agent.compiled(network), network[-1].in_features, groups.max() + 1
-        A = torch.zeros((number, size, size), dtype=torch.float64)
-        b = torch.zeros((number, size), dtype=torch.float64)
-        batches = [(group, rows[start:start + batch_size])
-                   for group, rows in enumerate(np.flatnonzero(groups == group) for group in range(number))
-                   for start in range(0, len(rows), batch_size)]
-        with torch.no_grad():
-            for group, batch in batches:
-                units = network.units(agent.tensors(first_states[batch]))
-                later_units = torch.from_numpy(next_units(ends[batch], agent.arrival_vectors(self.rng), compiled,
-                                                          agent.problem))
-                units, later_units, period_costs = (
-                    part - part.mean(dim=1, keepdim=True)
-                    for part in (units, later_units, torch.from_numpy(costs[batch])[:, :, None]))
-                weighted = (weights[batch, None, None].float() * units).flatten(0, 1).T
-                A[group] += weighted @ (units - later_units).flatten(0, 1)
-                b[group] += weighted @ period_costs.flatten()
-            left_out = [(0, 0), *zip(A, b)] if number > 1 else [(0, 0)]
-            outputs = torch.stack([torch.linalg.lstsq(A.sum(0) - part, b.sum(0) - costs_part, driver='gelsd').solution
-                                   for part, costs_part in left_out])
-            network[-1].weight[0] = outputs[0] / network.unit_cost
-        return outputs.float().numpy()
+        followed = np.flatnonzero((n[1:] == n[:-1]) & (n[1:] >= 0))
 
-    def policy_update(self, sampled_states, uncovered_states, epochs, batch_size, learning_rate,
-                      keep_present_action=False, outputs=None):
-        """Line 6, equation (4). Fits Q_psi' so that its lowest atomic action has a low G_theta in the sampled states
-        and a low Q_psi_b in the uncovered ones. With keep_present_action, the atomic action of psi_b stays the best one
-        if no other one has a lower G_theta. With the outputs of solve_output_coefficients for more than one group, the
-        upper 97.5% confidence bound of G_theta of an atomic action minus that of psi_b's replaces this difference."""
-        agent, states = self.agent, np.concatenate([sampled_states, uncovered_states])
-        feasible = agent._feasible(agent.tensors(states))
-        G = agent.action_values(self.policy_network, states, feasible).detach().masked_fill_(~feasible, torch.inf)
-        present = G.argmin(dim=1, keepdim=True)
-        policy, value = agent.compiled(self.policy_network), agent.compiled(self.value_network)
-        given = sampled_states, feasible[:len(sampled_states)].numpy()
-        if outputs is None:
-            costs = costs_to_go(*given, agent.arrival_vectors(self.rng), policy, value, agent.problem)
-        else:
-            value = value._replace(outputs=outputs, constants=np.repeat(value.constants, len(outputs)))
-            costs = upper_costs_to_go(*given, present[:len(sampled_states), 0].numpy(), agent.arrival_vectors(self.rng),
-                                      policy, value, agent.problem, NormalDist().inv_cdf(0.975))
-        G[:len(sampled_states)] = torch.from_numpy(costs)
-        lowest, best = G.masked_fill_(~feasible, torch.inf).min(dim=1, keepdim=True)
-        if keep_present_action:
-            best = torch.where(G.gather(1, present) == lowest, present, best)
+        def difference(rows):
+            V = network(agent.tensors(np.stack([first_states[rows], path_states[t[rows]]])))[:, :, 0]
+            return V[0] - V[1]
 
         def loss(batch):
-            Q = agent.action_values(self.fitted_network, states[batch], feasible[batch])
-            return selection_loss(Q, G[batch], best[batch], feasible[batch]).mean()
+            rows = followed[batch]
+            with torch.no_grad():
+                later = torch.from_numpy(totals[rows + 1]) if self.iteration == 1 else difference(rows + 1)
+            G = torch.from_numpy(costs[rows]) + agent.problem.discount_factor * later
+            return (torch.from_numpy(weights[rows]) * (difference(rows) - G) ** 2).mean()
 
+        self._minimize(loss, network, len(followed), 1, batch_size, learning_rate)
+
+    def fit_policy_cost(self, scenarios, path_states, path_costs, n, t, first_states, costs, totals, _, batch_size,
+                        learning_rate):
+        """Trial in place of line 5: fits V_theta by least squares to the policy cost on the branch and on the sample
+        path, each by itself, and not to their difference. The mean of V_theta on the sample paths starts at the mean
+        simulated cost."""
+        agent, network, (_, borders, _, likelihood_ratios) = self.agent, self.value_network, scenarios
+        followed = np.flatnonzero((n[1:] == n[:-1]) & (n[1:] >= 0))
+        remaining = np.append(np.cumsum((likelihood_ratios * path_costs)[::-1])[::-1], 0)
+        path_totals = (remaining[:-1] - np.repeat(remaining[borders[1:]], np.diff(borders))) / likelihood_ratios
+        with torch.no_grad():
+            network[2].bias += (path_totals.mean() - network(agent.tensors(path_states)).mean()) / network.unit_cost
+
+        def values(rows):
+            return network(agent.tensors(np.stack([first_states[rows], path_states[t[rows]]])))[:, :, 0]
+
+        def loss(batch):
+            rows = followed[batch]
+            present, following = path_costs[t[rows]], path_totals[t[rows + 1]]
+            with torch.no_grad():
+                later = (torch.from_numpy(np.stack([following + totals[rows + 1], following])).float()
+                         if self.iteration == 1 else values(rows + 1))
+            G = torch.from_numpy(np.stack([present + costs[rows], present])).float()
+            return ((values(rows) - G - agent.problem.discount_factor * later) ** 2).mean()
+
+        self._minimize(loss, network, len(followed), 1, batch_size, learning_rate)
+
+    def policy_update(self, states, epochs, batch_size, learning_rate):
+        """Line 6, equation (4). Fits all coefficients between psi_b and psi', those of step eta to the sum of Q_psi_b
+        and G_theta with the weights 1 - eta and eta, so that their policies select atomic actions with a low sum. Every
+        batch draws its eta. Only the coefficients of the hidden units change, because Q_psi is then nearly linear in
+        eta. In the first iteration psi_0 is random, so all coefficients of psi' change and eta is 1."""
+        agent = self.agent
+        feasible = agent._feasible(agent.tensors(states))
+        G = torch.from_numpy(costs_to_go(states, feasible.numpy(), agent.arrival_vectors(self.rng),
+                                         agent.compiled(self.policy_network), agent.compiled(self.value_network),
+                                         agent.problem))
+        present = [part.detach() for part in agent.arrays(self.policy_network)]
+        Q = agent.action_values(present, states, feasible)
+
+        def loss(batch):
+            step = 1.0 if self.iteration == 1 else self.rng.random()
+            arrays = [part.lerp(fitted, step) for part, fitted in zip(present, agent.arrays(self.fitted_network))]
+            return selection_loss(agent.action_values(arrays, states[batch], feasible[batch]),
+                                  Q[batch].lerp(G[batch], step), feasible[batch]).mean()
+
+        self.fitted_network[-1].requires_grad_(self.iteration == 1)
         self._minimize(loss, self.fitted_network, len(states), epochs, batch_size, learning_rate)
 
-    def select_step(self, heldout_scenarios, heldout_costs, steps):
-        """Line 7. Follows the policies with the coefficients psi_b + step (psi' - psi_b) on the held-out scenarios, and
-        returns the step whose mean cost change has the lowest upper confidence bound, its policy network, its costs,
-        and the bound. The steps are the given ones, or without them 1, 1/2, 1/4, ... as long as the mean cost is surely
-        higher, or this lowers the bound, above zero in units of its standard error. The confidence level of 97.5% holds
-        for all steps together."""
-        lowest, fitted = np.inf, self.fitted_network.state_dict()
-        for step in steps or (0.5 ** halvings for halvings in itertools.count()):
-            network = copy.deepcopy(self.policy_network)
-            for name, coefficients in network.state_dict().items():
-                coefficients.lerp_(fitted[name], step)
-            costs = self.agent.path_costs(network, heldout_scenarios)
-            change, standard_error = mean_and_standard_error(torch.from_numpy(costs - heldout_costs))
-            error_probability = 0.025 / len(steps) if steps else 0.0125 * step
-            margin = -NormalDist().inv_cdf(error_probability) * standard_error
-            bound = change + margin
-            score = bound / standard_error if bound > 0 and not steps else bound
-            if score < lowest:
-                lowest, selected = score, (step, network, costs, bound)
-            elif not steps and change <= margin:
-                break
-        return selected
+    def moved_network(self, step):
+        """The policy network with the coefficients psi_b + step (psi' - psi_b)."""
+        network, fitted = copy.deepcopy(self.policy_network), self.fitted_network.state_dict()
+        for name, coefficients in network.state_dict().items():
+            coefficients.lerp_(fitted[name], step)
+        return network
+
+    def calibrated_step(self, scenarios, step_rule='calibrated'):
+        """Line 7, equation (5). Follows the policies of psi_b and of the steps 1 and 1/2 on the scenarios. Returns the
+        mean cost of the first one, the cost change of step 1, the weights of the changes predicted by Q_psi_b and by
+        Q_psi' with which their sum is the simulated change for both steps, and the step whose policy selects the atomic
+        actions with the lowest sum. The scenario on which the policy of psi_b costs most is left out of the changes: if
+        its arrivals exceed the capacity for long, it alone would decide the step. Weights below zero count as zero. If
+        no weight is positive, the cost is lowest at step 0 or 1, and the simulated change selects between them. In the
+        first iteration the step is 1, because psi_0 is random. Trials: the step_rule 'one' always takes step 1, and
+        'halved' the first of the steps 1, 1/2, 1/4 and 1/8 whose simulated cost is lower than that of psi_b, or 0."""
+        agent, (initial_states, borders, arrivals, likelihood_ratios) = self.agent, scenarios
+        networks = agent.compiled(self.policy_network), agent.compiled(self.fitted_network)
+        costs = agent.path_costs(self.policy_network, scenarios)
+        others = np.arange(len(costs)) != costs.argmax()
+        shares = np.repeat(others / others.sum(), np.diff(borders)) * likelihood_ratios
+
+        def simulated(step):
+            return simulated_update(initial_states, borders, arrivals, *networks,
+                                    agent.compiled(self.moved_network(step)), agent.problem) @ shares
+
+        cost, (totals, *predictions) = costs[others].mean(), np.transpose([simulated(1), simulated(0.5)])
+        weights = np.linalg.lstsq(np.transpose(predictions), totals - cost, rcond=None)[0]
+        positive = weights.clip(min=0)
+        if self.iteration == 1 or step_rule == 'one':
+            step = 1.0
+        elif step_rule == 'halved':
+            tried = itertools.chain(totals, (simulated(step)[0] for step in (0.25, 0.125)))
+            step = next((0.5 ** halvings for halvings, other in enumerate(tried) if other < cost), 0.0)
+        else:
+            step = positive[1] / positive.sum() if positive.any() else float(totals[0] < cost)
+        return costs.mean(), totals[0] - cost, *weights, step
 
     def _minimize(self, loss, network, size, epochs, batch_size, learning_rate):
         batches = [batch.numpy() for _ in range(epochs) for batch in _batches(size, batch_size, self.rng)]
-        batches = batches[:int(np.ceil(len(batches) * self.share_of_steps))]
         optimizer = torch.optim.Adam(network.parameters(), lr=learning_rate)
         schedule = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, len(batches))
         for batch in batches:
@@ -212,85 +195,47 @@ class CoupledRolloutSolver:
             optimizer.step()
             schedule.step()
 
-    def solve(self, draw_scenarios, heldout_scenarios, other_scenarios, sampling_interval, branch_interval,
-              max_iterations=100, max_iterations_without_update=10, steps=(1, 0.5, 0.25), value_epochs=4,
-              policy_epochs=30, batch_size=512, value_learning_rate=5e-4, policy_learning_rate=3e-3,
-              complete_costs=False, kept_data='none', more_gradient_steps=True, keep_present_action=False,
-              follow_rejected_policy=True, hold_uncovered_states=True, path_groups=1, checkpoint=None, state=None):
-        """draw_scenarios(iteration) returns the scenarios of an iteration, and other_scenarios show its uncovered
-        states. The held-out initial states standardize the inputs of psi_0, and the first sampled states those of psi'
-        and theta. kept_data tells which data stay after an update with a step: 'none', the share 1 - step of them
-        ('share'), those of the last half of the iterations ('half'), or 'all'; without an update, all data since the
-        last one stay. Without more_gradient_steps, the fits take as many gradient steps as for the new data alone.
-        Without follow_rejected_policy, line 3 follows the policy of psi_b after an iteration without update too.
-        Without hold_uncovered_states, line 6 fits only the sampled states. With path_groups > 1, line 6 takes another
-        atomic action than that of psi_b only if its G_theta is surely lower, with standard errors from fits without
-        each of path_groups groups of sample paths in turn.
-        checkpoint saves the state after every update of the policy, from which a training continues without the kept
-        data, and at the end."""
-        if state is None:
-            initial_states, *_ = heldout_scenarios
-            self.policy_network.standardize(self.agent.tensors(initial_states))
-        else:
+    def solve(self, draw_scenarios, sampling_interval, max_iterations=100, policy_epochs=10, batch_size=512,
+              value_learning_rate=5e-4, policy_learning_rate=3e-3, step_rule='calibrated', fit_policy_cost=False,
+              checkpoint=None, state=None):
+        """draw_scenarios(iteration) returns the scenarios of an iteration. The first initial states standardize the
+        inputs of psi_0, and the first sampled states those of psi' and theta. checkpoint saves the state after every
+        iteration, from which a training continues as if it had never stopped."""
+        if step_rule not in ('calibrated', 'one', 'halved'):
+            raise ValueError(f"step_rule must be 'calibrated', 'one' or 'halved', got {step_rule!r}.")
+        if state is not None:
             self.load_state(state)
-        self.fitted_network.load_state_dict(self.policy_network.state_dict())
-        heldout_costs = self.agent.path_costs(self.policy_network, heldout_scenarios)
-        data, sizes, without_update = None, [], 0
-        while self.iteration < max_iterations and without_update < max_iterations_without_update:
+        scenarios = draw_scenarios(self.iteration + 1)
+        if state is None:
+            self.policy_network.standardize(self.agent.tensors(scenarios[0]))
+        while self.iteration < max_iterations:
             start = time.time()
             self.iteration += 1
             self.iteration_coefficients.append(network_coefficients(self.policy_network))
             self.rng = np.random.default_rng([self.agent.seed, 0, _TRAINING_STREAM, self.iteration])
 
-            scenarios = draw_scenarios(self.iteration)
-            if not follow_rejected_policy:
-                self.fitted_network.load_state_dict(self.policy_network.state_dict())
-            states, t = self.sampled_states(scenarios, sampling_interval)
+            states, t, path_states, path_costs = self.sampled_states(scenarios, sampling_interval)
             self.fitted_network.load_state_dict(self.policy_network.state_dict())
-            new = states, *self.policy_evaluation(scenarios, states, t, branch_interval, path_groups)
-            sizes.append([len(rows) for rows in new])
-            data = [np.concatenate(rows) for rows in zip(data, new)] if data else new
-            states, first_states, costs, weights, groups = data
-            self.share_of_steps = 1 if more_gradient_steps else sizes[-1][0] / len(states)
             if self.iteration == 1:
                 self.fitted_network.standardize(self.agent.tensors(states))
                 self.value_network.standardize(self.agent.tensors(states))
-            outputs = self.fit_value_function(first_states, costs, weights, groups, value_epochs, batch_size,
-                                              value_learning_rate, complete_costs)
-            uncovered_states = states[:0]
-            if self.iteration > 1 and hold_uncovered_states:
-                uncovered_states = self.uncovered_states(other_scenarios, states)
-            self.policy_update(states, uncovered_states, policy_epochs, batch_size, policy_learning_rate,
-                               keep_present_action, outputs if path_groups > 1 else None)
+            branches = self.policy_evaluation(scenarios, states, t, path_states, path_costs)
+            if fit_policy_cost:
+                self.fit_policy_cost(scenarios, path_states, path_costs, *branches, batch_size, value_learning_rate)
+            else:
+                self.fit_value_function(path_states, *branches, batch_size, value_learning_rate)
+            self.policy_update(states, policy_epochs, batch_size, policy_learning_rate)
 
-            step, network, step_costs, bound = self.select_step(heldout_scenarios, heldout_costs, steps)
-            change, standard_error = mean_and_standard_error(torch.from_numpy(step_costs - heldout_costs))
-            accepted = bound < 0
-            if accepted:
-                self.policy_network.load_state_dict(network.state_dict())
-                self.fitted_network.load_state_dict(network.state_dict())
-                heldout_costs = step_costs
-            without_update = 0 if accepted else without_update + 1
+            scenarios = draw_scenarios(self.iteration + 1)
+            cost, change, old_weight, new_weight, step = self.calibrated_step(scenarios, step_rule)
+            self.policy_network.load_state_dict(self.moved_network(step).state_dict())
 
             self.log.append({
-                'iteration': self.iteration, 'sampled_states': len(states), 'later_periods': len(first_states),
-                'accepted': int(accepted), 'step': step, 'heldout_cost': float(heldout_costs.mean()),
-                'heldout_change': change, 'heldout_standard_error': standard_error, 'seconds': time.time() - start})
+                'iteration': self.iteration, 'sampled_states': len(states), 'policy_cost': cost, 'cost_change': change,
+                'old_weight': old_weight, 'new_weight': new_weight, 'step': step,
+                'seconds': time.time() - start})
             print('Coupled rollouts: ' + ', '.join(f'{key} {value:.6g}' for key, value in self.log[-1].items()),
                   flush=True)
-            if accepted and checkpoint is not None:
-                checkpoint(self.get_state(finished=False))
-
-            if kept_data == 'half':
-                sizes = sizes[max(len(sizes) - self.iteration // 2, 0):]
-                data = [rows[len(rows) - number:]
-                        for rows, number in zip(data, np.sum(sizes, axis=0))] if sizes else None
-            elif accepted and kept_data == 'none':
-                data = None
-            elif accepted and kept_data == 'share':
-                kept, kept_periods = (self.rng.random(len(rows)) >= step for rows in (states, first_states))
-                data = [states[kept], *(rows[kept_periods] for rows in data[1:])]
-        state = self.get_state(finished=True)
-        if checkpoint is not None:
-            checkpoint(state)
-        return state
+            if checkpoint is not None:
+                checkpoint(self.get_state(finished=self.iteration == max_iterations))
+        return self.get_state(finished=True)
