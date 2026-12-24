@@ -68,7 +68,9 @@ DEFAULT_ATOMIC_COUPLED_ROLLOUTS_AGENT_ARGS = {
     },
 }
 
-OPTIONAL_ATOMIC_COUPLED_ROLLOUTS_AGENT_ARGS = ('update_threads', 'complete_costs', 'kept_data', 'more_gradient_steps')
+OPTIONAL_ATOMIC_COUPLED_ROLLOUTS_AGENT_ARGS = ('update_threads', 'complete_costs', 'kept_data', 'more_gradient_steps',
+                                               'keep_present_action', 'follow_rejected_policy', 'hold_uncovered_states',
+                                               'path_groups')
 
 # The starting values and the optional fields of an atomic policy training, by the method of train --method.
 ATOMIC_TRAINING_AGENT_ARGS = {

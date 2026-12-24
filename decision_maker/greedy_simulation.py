@@ -200,6 +200,15 @@ def finished_periods(states, network, problem):
     return costs.reshape(states.shape[:-1]), ends.reshape(states.shape)
 
 
+def mean_units(units, changes):
+    """The means of the outputs of the hidden units when their inputs are units + one of the changes."""
+    means = np.zeros_like(units)
+    for j in range(len(changes)):
+        for m in range(len(units)):
+            means[m] += max(units[m] + changes[j, m], np.float32(0))
+    return means / np.float32(len(changes))
+
+
 def next_value(state, changes, value_network, problem):
     """The discounted mean of the value network at the first state of the next period, from the state at the end of a
     period. changes: the change of the inputs of the units by every arrival vector."""
@@ -237,6 +246,32 @@ def costs_to_go(states, feasible, arrival_vectors, network, value_network, probl
     return values
 
 
+def upper_costs_to_go(states, feasible, present, arrival_vectors, network, value_network, problem, quantile):
+    """Equation (2) plus quantile standard errors of its difference to that of the atomic action present[n], for every
+    feasible atomic action of the states, and zero for the others. The first output of the value network is that of
+    equation (2). Each of the others leaves out one group of sample paths, which gives the standard errors
+    (jackknife)."""
+    values, changes = np.zeros(feasible.shape, np.float32), arrival_vectors @ value_network.waiting
+    horizon, coefficients = len(problem.overtime_costs), np.ascontiguousarray(value_network.outputs.T)
+    groups = coefficients.shape[1] - 1
+    for n in numba.prange(len(states)):
+        actions = np.flatnonzero(feasible[n])
+        found = np.zeros((len(actions), groups + 1), np.float32)
+        for a in range(len(actions)):
+            state = states[n].astype(np.float32)
+            cost, _ = finish_period(state, actions[a], network, problem)
+            units = units_at(state[1:horizon], state[horizon:], value_network, problem)
+            means = mean_units(units, changes)
+            for m in range(len(means)):
+                add(found[a], means[m], coefficients[m])
+            found[a] = cost + problem.discount_factor * (found[a] + value_network.constants)
+        others = found[:, 1:] - found[np.searchsorted(actions, present[n]), 1:]
+        for a in range(len(actions)):
+            squares = np.sum((others[a] - others[a].mean()) ** 2)
+            values[n, actions[a]] = found[a, 0] + quantile * np.sqrt(squares * (groups - 1) / groups)
+    return values
+
+
 def action_values(states, feasible, network, problem):
     """Equation (1): the atomic cost plus the value after it for every feasible atomic action of the states, and zero
     for the others."""
@@ -268,8 +303,9 @@ def action_value_gradients(states, slopes, network, problem, threads):
     atomic actions that are not feasible are zero."""
     horizon, (num_types, sessions) = len(problem.overtime_costs), problem.treatments.shape
     end = slopes.shape[1] - 1
-    parts = np.zeros((threads, 1 + 2 * horizon + num_types + slopes.shape[1] + 2, len(network.bias)), np.float32)
+    parts = np.empty((threads, 1 + 2 * horizon + num_types + slopes.shape[1] + 2, len(network.bias)), np.float32)
     for thread in numba.prange(threads):
+        parts[thread] = 0
         gradient = network_arrays(parts[thread], network.constants, problem)
         for n in range(thread, len(states), threads):
             slots, waiting = states[n, :horizon].astype(np.float32), states[n, horizon:].astype(np.float32)
@@ -318,6 +354,8 @@ finished_periods = numba.njit(finished_periods, parallel=True, error_model='nump
 next_value = numba.njit(next_value, error_model='numpy', cache=True)
 next_units = numba.njit(next_units, parallel=True, fastmath=True, error_model='numpy', cache=True)
 costs_to_go = numba.njit(costs_to_go, parallel=True, error_model='numpy', cache=True)
+mean_units = numba.njit(mean_units, fastmath=True, error_model='numpy', cache=True)
+upper_costs_to_go = numba.njit(upper_costs_to_go, parallel=True, error_model='numpy', cache=True)
 action_values = numba.njit(action_values, parallel=True, error_model='numpy', cache=True)
 network_arrays = numba.njit(network_arrays, cache=True)
 action_value_gradients = numba.njit(action_value_gradients, parallel=True, fastmath=True, error_model='numpy',

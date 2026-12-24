@@ -10,7 +10,7 @@ torch = pytest.importorskip("torch")
 
 from decision_maker.atomic_value_agent import AtomicValueAgent
 from decision_maker.greedy_simulation import (GREEDY, costs_to_go, finished_periods, next_units, simulated_branches,
-                                              simulated_paths, states_after)
+                                              simulated_paths, states_after, upper_costs_to_go)
 from experiments import get_config_by_type
 from metaheuristic_algorithm.ppo_solver import network_coefficients
 
@@ -222,6 +222,28 @@ def test_costs_to_go_add_the_expected_value_at_the_next_period_to_the_cost_of_th
         next_states[:, -env.num_types:] += torch.from_numpy(arrival_vectors)
         expected = cost + env.discount_factor * float(value_network(next_states).mean())
         np.testing.assert_allclose(found[n, action], expected, rtol=1e-5, atol=1e-2)
+
+
+def test_upper_costs_to_go_add_standard_errors_of_the_difference_to_the_present_action(env):
+    agent, rng = make_agent(env), np.random.default_rng(0)
+    states, arrival_vectors = agent.rows(initial_states(env, 4)), agent.arrival_vectors(rng)
+    feasible = agent._feasible(agent.tensors(states)).numpy()
+    present = np.array([agent._selected_action(state.numpy()) for state in agent.tensors(states)])
+    policy, value = agent.compiled(agent.policy_network), agent.compiled(random_value_network(env))
+    # The first output is that of all sample paths, and each of the others leaves out one of four groups of them.
+    outputs = (value.outputs * rng.normal(1, 0.1, size=(5, 1))).astype(np.float32)
+    outputs *= rng.normal(1, 0.1, size=outputs.shape).astype(np.float32)
+    constants = rng.normal(size=5).astype(np.float32)
+    G, *others = (costs_to_go(states, feasible, arrival_vectors, policy,
+                              value._replace(outputs=outputs[k:k + 1], constants=constants[k:k + 1]), agent.problem)
+                  for k in range(5))
+    differences = np.array([other - other[np.arange(4), present][:, None] for other in others])
+    expected = np.where(feasible, G + 2 * np.sqrt(3 * differences.var(axis=0)), 0)
+    found = upper_costs_to_go(states, feasible, present, arrival_vectors, policy,
+                              value._replace(outputs=outputs, constants=constants), agent.problem, 2.0)
+    np.testing.assert_allclose(found, expected, rtol=1e-4, atol=1e-2)
+    np.testing.assert_allclose(found[np.arange(4), present], G[np.arange(4), present], rtol=1e-6)
+    assert np.any(found > 1.001 * G)
 
 
 def test_action_values_and_their_gradient_are_those_of_equation_1(env):
