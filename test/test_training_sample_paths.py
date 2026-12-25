@@ -51,7 +51,8 @@ def ppo_training(env, sample_path_proposal, sampler):
 
 def coupled_training(env, sample_path_proposal, sampler):
     new_agent(env, seed=3).train(**settings(env, sample_path_number=SAMPLE_PATH_NUMBER,
-                                            sample_path_proposal=sample_path_proposal, initial_state_sampler=sampler))
+                                            sample_path_proposal=sample_path_proposal, initial_state_sampler=sampler,
+                                            max_iterations=3))
 
 
 def test_both_trainings_draw_the_same_sample_paths_in_every_iteration(env):

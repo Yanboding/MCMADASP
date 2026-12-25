@@ -11,16 +11,17 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 torch = pytest.importorskip("torch")
 
 from decision_maker.atomic_value_agent import AtomicValueAgent
-from decision_maker.greedy_simulation import GREEDY, simulated_branches
+from decision_maker.greedy_simulation import compared_actions, simulated_branches, simulated_paths, simulated_periods
 from experiments import get_config_by_type
 from importance_sampling import build_proposal
 from metaheuristic_algorithm import coupled_rollout_solver
-from metaheuristic_algorithm.coupled_rollout_solver import CoupledRolloutSolver
-from metaheuristic_algorithm.ppo_solver import network_coefficients
-from test.test_atomic_value_agent import (NETWORK_SPEC, enumerated_action_values, feasible_costs_to_go,
-                                          greedy_costs_to_go, make_agent, periods_of_solve, states_of_period)
+from metaheuristic_algorithm.coupled_rollout_solver import CoupledRolloutSolver, rest_of_scenarios
+from metaheuristic_algorithm.ppo_solver import load_network_coefficients, network_coefficients
+from test.test_atomic_value_agent import (NETWORK_SPEC, enumerated_action_values, feasible_costs_to_go, make_agent,
+                                          mean_after_arrivals, periods_of_solve, state_constant, states_of_period)
 
-STATE_KEYS = {'policy_coefficients', 'value_coefficients', 'iteration', 'finished', 'log', 'iteration_coefficients'}
+STATE_KEYS = {'policy_coefficients', 'value_coefficients', 'iteration_coefficients', 'new_coefficients', 'iteration',
+              'finished', 'log', 'kept', 'added'}
 
 
 @pytest.fixture
@@ -43,21 +44,22 @@ def proposal(discount_factor_proposal=0.9):
 
 def settings(env, **changes):
     return {'sample_path_number': 8, 'sample_path_proposal': proposal(),
-            'initial_state_sampler': initial_state_sampler(env), 'sampling_interval': 3, 'branch_interval': 2,
-            'heldout_path_number': 16, 'max_iterations': 3, 'steps': [1], 'policy_epochs': 2, 'batch_size': 32,
-            'update_threads': 1, **changes}
+            'initial_state_sampler': initial_state_sampler(env), 'sampling_interval': 2, 'branch_interval': 2,
+            'compared_number': 3, 'max_iterations': 4, 'least_decrease': -1e12, 'value_epochs': 2, 'policy_epochs': 2,
+            'batch_size': 32, 'update_threads': 1, **changes}
 
 
 def new_agent(env, seed=0):
     return AtomicValueAgent(env, env.discount_factor, NETWORK_SPEC, seed=seed)
 
 
-def sampled_states(agent, fitted):
-    """A solver with the networks of the two agents, scenarios, and the states and periods that it samples on them."""
+def second_iteration(env, **changes):
+    """A solver in its second iteration, whose best policy is the greedy policy of the agent, and scenarios."""
+    agent = make_agent(env, **changes)
     solver = CoupledRolloutSolver(agent)
-    solver.fitted_network, solver.rng = fitted.policy_network, np.random.default_rng(0)
-    scenarios = agent.scenarios(proposal(), 1, initial_state_sampler(agent.env)(1, 6))
-    return solver, scenarios, *solver.sampled_states(scenarios, 2)
+    solver.iteration, solver.rng = 2, np.random.default_rng(1)
+    solver.policy, solver.best = agent.compiled_policy(False), (network_coefficients(agent.policy_network), None)
+    return solver, agent.scenarios(proposal(), 1, initial_state_sampler(env)(1, 6))
 
 
 def same_coefficients(first, second):
@@ -68,314 +70,293 @@ def without_times(log):
     return [{key: value for key, value in row.items() if key != 'seconds'} for row in log]
 
 
-def test_line_3_samples_the_atomic_states_that_the_fitted_policy_visits(env):
-    agent, fitted = make_agent(env), make_agent(env, seed=3)
-    _, (rows, borders, arrivals, _), states, t = sampled_states(agent, fitted)
+def test_line_4_samples_the_atomic_states_that_the_greedy_policy_visits(env):
+    solver, (rows, borders, arrivals, _) = second_iteration(env)
+    agent = solver.agent
+    states, begin = solver.sample_states(simulated_paths(rows, borders, arrivals, *solver.policy, agent.problem), 2)
     visited, periods = [], []
-    for state, begin, end in zip(fitted.tensors(rows), borders, borders[1:]):
-        for period in range(begin, end):
-            visited += states_of_period(fitted, state)
+    for state, first, last in zip(agent.tensors(rows), borders, borders[1:]):
+        _, later_states = periods_of_solve(agent, state, arrivals[first:last])
+        for period, state in enumerate(torch.cat([state[None], later_states[:-1]]), first):
+            visited += states_of_period(agent, state)
             periods += [period] * (len(visited) - len(periods))
-            state = periods_of_solve(fitted, state, arrivals[period:period + 1])[1][0]
-    visited = torch.stack(visited)[np.random.default_rng(0).integers(2)::2]
-    periods = np.array(periods)[np.random.default_rng(0).integers(2)::2]
+    offset = np.random.default_rng(1).integers(2)
+    visited, periods = torch.stack(visited)[offset::2], np.array(periods)[offset::2]
     has_booking = agent._feasible(visited).sum(dim=1).numpy() > 1
     np.testing.assert_array_equal(agent.tensors(states).numpy(), visited[has_booking].numpy())
-    np.testing.assert_array_equal(t, periods[has_booking])
+    np.testing.assert_array_equal(begin, periods[has_booking])
 
 
-def test_line_4_follows_three_branches_from_a_part_of_the_sampled_states(env, monkeypatch):
-    agent, calls = make_agent(env), []
+def longest_twice(scenarios):
+    initial_states, borders, *periods = scenarios
+    lengths = np.diff(borders)
+    longest = lengths.argmax()
+    return (initial_states[[longest, longest]], np.arange(3) * lengths[longest],
+            *(np.concatenate([rows[borders[longest]:borders[longest + 1]]] * 2) for rows in periods))
+
+
+@pytest.mark.parametrize('better, clear', [(True, True), (False, True), (False, False)])
+def test_line_3_goes_back_only_if_the_interval_lies_above_0(env, better, clear):
+    """The new policy uses V_theta. It is better than the greedy policy, and worse than the policy with V_theta = 0. The
+    difference comes from the longest scenario, so 24 scenarios do not show it, but this one two times does."""
+    solver, _ = second_iteration(env, with_value=True)
+    agent, coefficients = solver.agent, solver.coefficients()
+    scenarios = agent.scenarios(proposal(), 1, initial_state_sampler(env)(1, 24))
+    if clear:
+        scenarios = longest_twice(scenarios)
+    if not better:
+        with torch.no_grad():
+            agent.value_network[2].weight *= 0
+        solver.policy = agent.compiled_policy(True)
+        solver.load_coefficients(coefficients)
+    old_policy, new_coefficients = solver.policy, solver.coefficients()
+    new_paths, measured, predicted = solver.compare_policies(scenarios)
+    new_policy = agent.compiled_policy(True)
+    borders, likelihood_ratios = scenarios[1], scenarios[3]
+
+    def errors(states, policy):
+        """What a period from every state costs, plus the mean of V_theta after it, minus V_theta at the state."""
+        last_states, costs = simulated_periods(states, *policy, agent.problem)
+        with torch.no_grad():
+            values = agent.value_network(agent.tensors(states))[:, 0].numpy() - state_constant(agent)
+        return costs + mean_after_arrivals(agent, agent.tensors(last_states)) - values
+
+    def totals(costs):
+        return np.add.reduceat(likelihood_ratios * costs, borders[:-1])
+
+    expected = [simulated_paths(*scenarios[:3], *policy, agent.problem) for policy in (new_policy, old_policy)]
+    new_errors = errors(expected[0][0], new_policy)
+    for (mean, half_width), states in ((measured, expected[1][0]), (predicted, expected[0][0])):
+        changes = totals(new_errors - errors(states, old_policy))
+        assert mean == pytest.approx(changes.mean(), rel=0.05)
+        assert half_width == pytest.approx(1.96 * changes.std(ddof=1) / len(changes) ** 0.5, rel=0.05, abs=0.01)
+    kept = simulated_paths(*scenarios[:3], *solver.policy, agent.problem)
+    for found, path in ((new_paths, expected[0]), (kept, expected[0 if better or not clear else 1])):
+        np.testing.assert_array_equal(found[0], path[0])
+        np.testing.assert_allclose(found[3], path[3])
+    assert np.sign(measured[0]) == (-1 if better else 1)
+    assert (abs(measured[0]) > measured[1]) == clear
+    assert (solver.best[1] is not None) == (better or not clear)
+    assert not (better or not clear) or all(same_coefficients(*pair) for pair in zip(solver.best, new_coefficients))
+
+
+def test_line_5_follows_the_best_policy_and_follows_it_after_another_atomic_action(env, monkeypatch):
+    solver, scenarios = second_iteration(env)
+    agent, calls = solver.agent, []
     monkeypatch.setattr(coupled_rollout_solver, 'simulated_branches',
                         lambda *arguments: calls.append(arguments) or simulated_branches(*arguments))
-    solver, scenarios, states, t = sampled_states(agent, make_agent(env, seed=3))
-    first_states, weights = solver.policy_evaluation(scenarios, states, t, 3)
-    (followed, begin, actions, borders, arrivals, likelihood_ratios, network, _), = calls
-    np.testing.assert_array_equal(followed, states[::3])
-    np.testing.assert_array_equal(begin, t[::3])
-    assert borders is scenarios[1] and arrivals is scenarios[2] and likelihood_ratios is scenarios[3]
-    np.testing.assert_array_equal(network.outputs, agent.compiled(agent.policy_network).outputs)
-
-    assert np.all(actions[:, 0] == GREEDY) and np.all(actions[:, 1] == agent.end_of_period_action)
-    assert agent.feasible_bookings(followed)[np.arange(len(actions)), actions[:, 2]].all()
-    assert len(set(actions[:, 2])) > 1
-
-    totals, number, all_first_states = simulated_branches(*calls[0])
-    np.testing.assert_array_equal(first_states, all_first_states)
-    squares = totals.var(axis=1)
-    np.testing.assert_allclose(weights, (1 / (squares + np.median(squares)))[number])
+    states, begin = solver.sample_states(simulated_paths(*scenarios[:3], *solver.policy, agent.problem), 2)
+    *found, weights = solver.policy_evaluation(scenarios, states, begin)
+    (starts, actions, *rest), = calls
+    assert starts is states
+    for part, expected in zip(rest, rest_of_scenarios(scenarios, begin)):
+        np.testing.assert_array_equal(part, expected)
+    greedy = compared_actions(states, 1, np.zeros(len(states), int), solver.policy[0], agent.problem)[:, 0]
+    assert (actions != greedy).all() and (actions >= 0).all() and (actions != agent.end_of_period_action).any()
+    number, *expected, G = simulated_branches(*calls[0])
+    differ = number >= 0
+    for part, values in zip(found, expected, strict=True):
+        np.testing.assert_array_equal(part, values[differ])
+    assert (found[0][:, 0] != found[0][:, 1]).any(axis=1).all()
+    np.testing.assert_allclose(weights, (1 / (G ** 2 + np.median(G[G != 0] ** 2)))[number[differ]])
 
 
-@pytest.mark.parametrize('iteration, solutions', [(1, 2), (2, 1)])
-def test_every_batch_of_line_5_and_line_6_take_new_arrival_vectors(env, monkeypatch, iteration, solutions):
-    agent = make_agent(env)
-    solver, scenarios, states, t = sampled_states(agent, agent)
-    solver.iteration = iteration
-    first_states, weights = solver.policy_evaluation(scenarios, states, t, 1)
-    vectors = []
-
-    def record(name, position):
-        function = getattr(coupled_rollout_solver, name)
-
-        def recorded(*arguments):
-            vectors.append(arguments[position].tobytes())
-            return function(*arguments)
-
-        monkeypatch.setattr(coupled_rollout_solver, name, recorded)
-
-    record('next_units', 1)
-    record('costs_to_go', 2)
-    solver.fit_value_function(first_states, weights, 2, 32, 1e-3)
-    # Two epochs, and the output coefficients after them, in the first iteration before them too.
-    batches = (2 + solutions) * int(np.ceil(len(first_states) / 32))
-    assert len(vectors) == batches > 4
-    solver.policy_update(states, states[:0], 2, 32, 1e-3)
-    assert len(vectors) == len(set(vectors)) == batches + 1
+def test_the_rest_of_a_scenario_begins_in_the_given_period():
+    scenarios = None, np.array([0, 3, 4, 9]), np.arange(9) * 10, np.arange(9) * 100
+    rest, arrivals, likelihood_ratios = rest_of_scenarios(scenarios, np.array([1, 8, 3, 4]))
+    np.testing.assert_array_equal(rest, [0, 2, 3, 4, 9])
+    np.testing.assert_array_equal(arrivals, [10, 20, 80, 30, 40, 50, 60, 70, 80])
+    np.testing.assert_array_equal(likelihood_ratios, 10 * arrivals)
 
 
 @pytest.mark.parametrize('iteration', [1, 2])
-def test_line_5_fits_the_differences_between_the_branches_to_those_of_equation_2(env, iteration):
-    agent = make_agent(env)
-    solver, scenarios, states, t = sampled_states(agent, agent)
-    solver.iteration = iteration
-    first_states, weights = solver.policy_evaluation(scenarios, states, t, 1)
-    arrival_vectors = env.arrival_generator.rvs(1000, np.random.default_rng(1)).astype(np.float32)
+def test_line_6_fits_the_differences_between_the_states_of_the_new_and_the_kept_pairs(env, monkeypatch, iteration):
+    solver, scenarios = second_iteration(env)
+    agent, losses, minimize = solver.agent, [], solver._minimize
+    paths = simulated_paths(*scenarios[:3], *solver.policy, agent.problem)
+    branches = solver.policy_evaluation(scenarios, *solver.sample_states(paths, 2))
+    solver.iteration, (pairs, last_pairs, costs, totals, weights) = iteration, branches
+    if iteration == 2:
+        kept = solver.kept['pairs'] = np.stack([paths[0][:-1], paths[0][1:]], axis=1)[:len(pairs) // 2]
+        (states, period_costs), (others, other_costs) = (
+            simulated_periods(kept[:, k], *solver.policy, agent.problem) for k in range(2))
+        pairs, last_pairs = (np.concatenate(x) for x in ((pairs, kept), (last_pairs, np.stack([states, others], 1))))
+        costs = np.append(costs, period_costs - other_costs)
+    agent.sampled_arrivals = agent.sampled_arrivals[:1]
+    monkeypatch.setattr(solver, '_minimize', lambda loss, network, size, *settings: (
+        losses.append(loss(np.arange(size), agent.compiled(network))[0]), minimize(loss, network, size, *settings)))
 
-    def squares():
+    def mean_loss():
+        """The mean of the loss of line 6 over all pairs."""
         with torch.no_grad():
-            values = solver.value_network(agent.tensors(first_states))[..., 0].numpy()
-        targets = greedy_costs_to_go(agent, agent.value_network, first_states, arrival_vectors)
-        return np.mean(weights * np.var(values - targets, axis=1))
+            now = [solver.value_network(agent.tensors(pairs[:, k]))[:, 0].numpy() for k in range(2)]
+        if iteration == 1:
+            return np.mean(weights * (now[0] - now[1] - totals) ** 2)
+        later = [mean_after_arrivals(agent, agent.tensors(last_pairs[:, k])) for k in range(2)]
+        return np.abs(now[0] - now[1] - costs - later[0] + later[1]).mean()
 
-    before, policy = squares(), network_coefficients(solver.fitted_network)
-    solver.fit_value_function(first_states, weights, 5, 32, 3e-3)
-    assert squares() < 0.1 * before
-    assert same_coefficients(network_coefficients(solver.fitted_network), policy)
-
-
-def test_the_output_coefficients_of_line_5_solve_equation_3(env, monkeypatch):
-    agent = make_agent(env)
-    solver, scenarios, states, t = sampled_states(agent, agent)
-    first_states, weights = solver.policy_evaluation(scenarios, states, t, 1)
-    # With the same arrival vectors in every batch, the solution has no sampling error.
-    arrival_vectors = agent.arrival_vectors(np.random.default_rng(1))
-    monkeypatch.setattr(agent, 'arrival_vectors', lambda rng: arrival_vectors)
-    solver.fit_value_function(first_states, weights, 1, 32, 3e-3)
-    network, inputs = solver.value_network, agent.tensors(first_states)
-    with torch.no_grad():
-        units = network.units(inputs).numpy()
-        errors = network(inputs)[..., 0].numpy() - greedy_costs_to_go(agent, network, first_states, arrival_vectors)
-    terms = weights[:, None, None] * (errors - errors.mean(axis=1, keepdims=True))[..., None] * units
-    assert np.all(np.abs(terms.sum(axis=(0, 1))) <= 1e-3 * np.abs(terms).sum(axis=(0, 1)))
+    before, policy = mean_loss(), network_coefficients(solver.policy_network)
+    for _ in range(50):
+        solver.fit_value_function(*branches, 1, 32, 1e-2)
+    assert losses[0] == pytest.approx(before, rel=1e-3)
+    assert mean_loss() < 0.8 * before
+    assert same_coefficients(network_coefficients(solver.policy_network), policy)
 
 
-def test_the_selection_loss_bounds_what_the_selected_atomic_action_costs_more_than_the_best_one():
-    Q, G = torch.randn(2, 200, 9, generator=torch.Generator().manual_seed(0))
-    feasible = torch.rand(200, 9, generator=torch.Generator().manual_seed(1)) < 0.5
-    feasible[:, 0] = True
-    losses = coupled_rollout_solver.selection_loss(Q, G, feasible)
-    for loss, q, g, mask in zip(losses, Q, G, feasible):
-        q, g = q[mask], g[mask]
-        assert loss.item() == pytest.approx(((g - 2 * q).max() + 2 * q[g.argmin()] - g.min()).item(), abs=1e-5)
-        assert loss >= g[q.argmin()] - g.min() - 1e-5
-    assert torch.equal(coupled_rollout_solver.selection_loss(G, G, feasible), torch.zeros(200))
+@pytest.mark.parametrize('name, shape', [('states', (3,)), ('pairs', (2, 3))])
+def test_every_state_and_every_pair_is_kept_with_the_same_probability(env, name, shape):
+    solver, counts, numbers = CoupledRolloutSolver(new_agent(env)), np.zeros(5), np.array([40, 20, 60, 30, 50])
+    for repetition in range(200):
+        solver.rng, solver.kept, solver.added[name] = np.random.default_rng(repetition), {}, 0
+        for iteration, number in enumerate(numbers):
+            solver.keep(name, np.full((number, *shape), iteration, np.int16))
+            assert solver.kept[name].shape == (40, *shape)
+        counts += np.bincount(solver.kept[name][(slice(None), *(0 for _ in shape))], minlength=5)
+    np.testing.assert_allclose(counts / counts.sum(), numbers / 200, atol=4 * (0.21 / counts.sum()) ** 0.5)
 
 
-def test_line_6_lowers_equation_2_of_the_selected_atomic_actions(env):
-    agent, fitted = make_agent(env), make_agent(env)
-    solver, _, states, _ = sampled_states(agent, fitted)
-    arrival_vectors = agent.arrival_vectors(copy.deepcopy(solver.rng))
+@pytest.mark.parametrize('iteration', [1, 2])
+def test_line_7_lowers_the_costs_to_go_of_the_selected_atomic_actions(env, monkeypatch, iteration):
+    solver, scenarios = second_iteration(env, with_value=True)
+    agent, compared, solver.iteration = solver.agent, [], iteration
+    states = simulated_paths(*scenarios[:3], *solver.policy, agent.problem)[0]
+    monkeypatch.setattr(coupled_rollout_solver, 'compared_actions', lambda *arguments: (
+        compared.append(arguments) or compared_actions(*arguments)))
+    G = feasible_costs_to_go(agent, states[:20])
 
     def additional_costs():
-        total = 0.0
-        for row in states[:20]:
-            values = enumerated_action_values(fitted, agent.tensors(row[None])[0])
-            costs = feasible_costs_to_go(agent, agent.value_network, row[None], arrival_vectors)[0, list(values)]
-            total += costs[np.argmin(list(values.values()))] - costs.min()
-        return total
+        """What the atomic actions of the policy cost more than the best ones."""
+        values = [enumerated_action_values(agent, state) for state in agent.tensors(states[:20])]
+        return sum(row[min(selected, key=selected.get)] - row.min() for row, selected in zip(G, values))
 
-    before, value = additional_costs(), network_coefficients(agent.value_network)
-    solver.policy_update(states, states[:0], 60, 32, 3e-3)
-    assert additional_costs() < 0.2 * before
-    assert same_coefficients(network_coefficients(agent.value_network), value)
-
-
-def test_the_uncovered_states_are_from_periods_that_start_outside_the_range_of_the_sampled_states(env):
-    agent = make_agent(env)
-    solver, scenarios, states, _ = sampled_states(agent, agent)
-    states = states[:3]
-    expected = []
-    initial_states, borders, arrivals, _ = scenarios
-    for state, begin, end in zip(agent.tensors(initial_states), borders, borders[1:]):
-        _, next_states = periods_of_solve(agent, state, arrivals[begin:end])
-        for first_state in (state, *next_states[:-1]):
-            if (agent.rows(first_state[None])[0] > states.max(axis=0)).any():
-                visited = agent.rows(torch.stack(states_of_period(agent, first_state)))
-                expected += list(visited[agent.feasible_bookings(visited).any(axis=1)])
-    assert 0 < len(expected)
-    np.testing.assert_array_equal(solver.uncovered_states(scenarios, states), expected)
-
-
-def test_line_6_keeps_the_old_values_in_the_uncovered_states(env):
-    def change(kept):
-        agent, fitted = make_agent(env), make_agent(env)
-        solver, _, states, _ = sampled_states(agent, fitted)
-        covered, uncovered = np.array_split(states[np.argsort(states.sum(axis=1))], 2)
-        solver.policy_update(covered, uncovered[:len(uncovered) * kept], 60, 32, 3e-3)
-        total = 0.0
-        for row in uncovered[-20:]:
-            new, old = (list(enumerated_action_values(policy, agent.tensors(row[None])[0]).values())
-                        for policy in (fitted, agent))
-            total += np.var(np.array(new) - old) / np.var(old)
-        return total
-
-    assert change(True) < 0.2 * change(False)
-
-
-def replace_path_costs(monkeypatch, means):
-    """The policy costs on the held-out paths have the given means, one for every call."""
-    means = iter(means)
-    monkeypatch.setattr(AtomicValueAgent, 'path_costs', lambda self, *arguments: next(means) + np.arange(16.0))
+    before, value = additional_costs(), network_coefficients(solver.value_network)
+    mean = agent.tensors(states).mean(dim=0) if iteration == 1 else agent.policy_network.mean.clone()
+    solver.policy_update(states, 5, 60, 32, 3e-3)
+    assert additional_costs() < 0.35 * before
+    assert same_coefficients(network_coefficients(solver.value_network), value)
+    (rows, number, seeds, *_), = compared
+    assert rows is states and number == 5 and len(set(seeds)) == len(states)
+    np.testing.assert_allclose(solver.policy_network.mean, mean, rtol=1e-5)
 
 
 def record_calls(monkeypatch, name):
-    """The coefficients of the fitted network before and after every call of the method, and what it returns."""
+    """The arguments of every call of the method and what it returns."""
     method, calls = getattr(CoupledRolloutSolver, name), []
 
     def recorded(self, *arguments):
-        before = network_coefficients(self.fitted_network)
-        result = method(self, *arguments)
-        calls.append((before, network_coefficients(self.fitted_network), result))
-        return result
+        calls.append((arguments, method(self, *arguments)))
+        return calls[-1][1]
 
     monkeypatch.setattr(CoupledRolloutSolver, name, recorded)
     return calls
 
 
-def test_the_first_sampled_states_standardize_the_fitted_networks(env, monkeypatch):
-    replace_path_costs(monkeypatch, [100, 90, 80, 70])
-    calls = record_calls(monkeypatch, 'sampled_states')
-    agent = new_agent(env)
-    result = agent.train(**settings(env))
-    assert same_coefficients(calls[0][0], result['iteration_coefficients'][0])
-    states = agent.tensors(calls[0][2][0])
-    for coefficients in (*result['iteration_coefficients'][1:], result['policy_coefficients'],
-                         result['value_coefficients']):
+def test_the_first_new_states_standardize_both_networks(env, monkeypatch):
+    calls, agent = record_calls(monkeypatch, 'sample_states'), new_agent(env)
+    result = agent.train(**settings(env, max_iterations=2))
+    (_, (states, _)), = calls
+    states = agent.tensors(states)
+    for coefficients in result['new_coefficients']:
         np.testing.assert_allclose(coefficients['mean'], states.mean(dim=0), rtol=1e-5)
         np.testing.assert_allclose(coefficients['scale'], states.std(dim=0).clamp(min=1.0), rtol=1e-5)
 
 
-def test_only_a_lower_policy_cost_on_the_heldout_paths_updates_the_policy(env, monkeypatch):
-    replace_path_costs(monkeypatch, [100, 90, 95, 94, 80])
-    sampling, updates, saved = (record_calls(monkeypatch, 'sampled_states'), record_calls(monkeypatch, 'policy_update'),
-                                [])
-    result = new_agent(env).train(**settings(env, max_iterations=4, checkpoint=saved.append))
-    log, policies = result['log'], result['iteration_coefficients'] + [result['policy_coefficients']]
-    assert [row['accepted'] for row in log] == [1, 0, 0, 1]
-    assert [row['heldout_cost'] for row in log] == [97.5, 97.5, 97.5, 87.5]
-    assert same_coefficients(policies[1], policies[2]) and same_coefficients(policies[1], policies[3])
-    assert same_coefficients(policies[1], updates[0][1]) and same_coefficients(policies[4], updates[3][1])
-    # After a rejected iteration, the next one samples states of its fitted policy too, and fits again from psi_b.
-    assert all(same_coefficients(sampling[b][0], updates[b - 1][1]) for b in (1, 2, 3))
-    assert all(same_coefficients(updates[b][0], policies[b]) for b in (1, 2, 3))
-    states = np.array([len(call[2][0]) for call in sampling])
-    assert [row['sampled_states'] for row in log] == [states[0], states[1], states[1:3].sum(), states[1:].sum()]
-    assert [(state['iteration'], state['finished']) for state in saved] == [(1, False), (4, False), (4, True)]
+def test_lines_5_and_7_use_the_new_states_and_the_ones_kept_so_far(env, monkeypatch):
+    names, kept = ('sample_states', 'policy_evaluation', 'policy_update'), []
+    samples, evaluations, updates = (record_calls(monkeypatch, name) for name in names)
+    new_agent(env).train(**settings(env, checkpoint=lambda state: kept.append(state['kept']['states'].copy())))
+    new = [states for _, (states, _) in samples]
+    assert len(new) == len(evaluations) == len(updates) == 3
+    for iteration in range(3):
+        states = np.concatenate([new[0]] if iteration == 0 else [new[iteration], kept[iteration - 1]])
+        np.testing.assert_array_equal(updates[iteration][0][0], states)
+        (scenarios, starts, begin), _ = evaluations[iteration]
+        assert len(starts) == -(-len(new[iteration]) // 2) and {*map(tuple, starts)} <= {*map(tuple, states)}
+        assert 0 <= begin.min() and begin.max() < scenarios[1][-1] and len(set(begin)) > len(begin) // 8
+        periods = dict(zip(map(tuple, new[iteration]), samples[iteration][1][1]))
+        found = [period == periods.get(tuple(state)) for state, period in zip(starts, begin)]
+        assert np.mean(found) == 1 if iteration == 0 else np.mean(found) > 0.3
+    assert len(kept[2]) == len(new[0]) and 0 < (kept[2] != new[0]).any(axis=1).mean() < 1
 
 
-def test_the_policy_takes_the_step_with_the_lowest_upper_confidence_bound(env, monkeypatch):
-    # The full step lowers the policy cost most on average, but the half step more surely.
-    spread = np.tile([-1, 1], 8)
-    replace_path_costs(monkeypatch, [100, 80 + 60 * spread, 90 + 4 * spread, 95, 99, 101, 102])
-    sampling, updates = record_calls(monkeypatch, 'sampled_states'), record_calls(monkeypatch, 'policy_update')
-    result = new_agent(env).train(**settings(env, max_iterations=2, steps=[1, 0.5, 0.25]))
-    log, policy, fitted = result['log'], result['iteration_coefficients'][0], updates[0][1]
-    assert [(row['accepted'], row['step'], row['heldout_change']) for row in log] == [(1, 0.5, -10), (0, 1, 9)]
-    for name, coefficients in result['policy_coefficients'].items():
-        np.testing.assert_allclose(coefficients, (policy[name] + fitted[name]) / 2, rtol=1e-5)
-    assert same_coefficients(sampling[1][0], result['policy_coefficients'])
+def test_line_6_uses_the_pairs_of_the_new_branches_and_as_many_kept_so_far(env, monkeypatch):
+    evaluations, kept, periods = record_calls(monkeypatch, 'policy_evaluation'), [], []
+    fit = CoupledRolloutSolver.fit_value_function
+
+    def fitted(self, *arguments):
+        with monkeypatch.context() as patch:
+            patch.setattr(coupled_rollout_solver, 'simulated_periods', lambda states, *rest: (
+                periods.append((self.iteration, states)) or simulated_periods(states, *rest)))
+            fit(self, *arguments)
+
+    monkeypatch.setattr(CoupledRolloutSolver, 'fit_value_function', fitted)
+    new_agent(env).train(**settings(env, checkpoint=lambda state: kept.append(state['kept']['pairs'].copy())))
+    assert [iteration for iteration, _ in periods] == [2, 3]
+    for iteration, states in periods:
+        new, kept_so_far = evaluations[iteration - 1][1][0], kept[iteration - 2]
+        used = states.reshape(-1, *new.shape[1:])
+        assert len(used) == min(len(new), len(kept_so_far))
+        assert {*map(bytes, used)} <= {*map(bytes, kept_so_far)}
+    new = evaluations[2][1][0]
+    assert len(kept[2]) == len(evaluations[0][1][0]) and {*map(bytes, kept[2])} & {*map(bytes, new)}
 
 
-@pytest.mark.parametrize('steps, accepted', [([1], 1), ([1, 0.5, 0.25], 0)])
-def test_the_confidence_level_holds_for_all_steps_together(env, monkeypatch, steps, accepted):
-    # The mean change is -2.2 standard errors: 1.96 are enough for one step, three steps need 2.39.
-    spread = np.tile([-1, 1], 8) / np.std(np.tile([-1, 1], 8), ddof=1)
-    replace_path_costs(monkeypatch, [100, 100 - 2.2 / 4 + spread, 100, 100])
-    row, = new_agent(env).train(**settings(env, max_iterations=1, steps=steps))['log']
-    assert row['accepted'] == accepted
-
-
-def test_training_stops_after_the_given_number_of_iterations_without_an_update(env, monkeypatch):
-    replace_path_costs(monkeypatch, [100, 90] + [100] * 9)
+def test_the_checkpoints_have_the_policies_of_all_iterations(env):
     saved = []
-    result = new_agent(env).train(**settings(env, max_iterations=9, max_iterations_without_update=3,
-                                             checkpoint=saved.append))
-    assert result['finished'] and result['iteration'] == 4
-    assert [state['iteration'] for state in saved] == [1, 4]
+    result = new_agent(env).train(**settings(env, checkpoint=saved.append))
+    assert [state['iteration'] for state in saved] == [1, 2, 3, 4]
+    assert [state['finished'] for state in saved] == [False, False, False, True]
+    for state, later in zip(saved, saved[1:]):
+        assert len(state['iteration_coefficients']) == state['iteration']
+        for expected, found in zip(state['new_coefficients'], later['iteration_coefficients'][-1]):
+            assert same_coefficients(expected, found)
+    assert any(result['policy_coefficients'] is policy for policy, _ in result['iteration_coefficients'])
 
 
-def test_a_continued_training_equals_an_uninterrupted_one(env, monkeypatch):
-    replace_path_costs(monkeypatch, [100, 90, 95, 94, 80, 85])
+def test_a_continued_training_equals_an_uninterrupted_one(env):
     saved = []
-    uninterrupted = new_agent(env).train(**settings(env, max_iterations=5, checkpoint=saved.append))
-    assert set(uninterrupted) == STATE_KEYS and saved[0]['iteration'] == 1
-    replace_path_costs(monkeypatch, [90, 95, 94, 80, 85])
-    resumed = new_agent(env).train(**settings(env, max_iterations=5, state=copy.deepcopy(saved[0])))
-    for name in ('policy_coefficients', 'value_coefficients'):
-        assert same_coefficients(resumed[name], uninterrupted[name])
+    uninterrupted = new_agent(env).train(**settings(
+        env, checkpoint=lambda state: saved.append(copy.deepcopy(state))))
+    assert set(uninterrupted) == STATE_KEYS and len(saved) == 4
+    resumed = new_agent(env).train(**settings(env, state=saved[1]))
+    assert same_coefficients(resumed['policy_coefficients'], uninterrupted['policy_coefficients'])
+    for found, expected in zip(resumed['new_coefficients'], uninterrupted['new_coefficients']):
+        assert same_coefficients(found, expected)
     assert without_times(resumed['log']) == without_times(uninterrupted['log'])
-    assert len(resumed['iteration_coefficients']) == 5
+    for name in ('states', 'pairs'):
+        np.testing.assert_array_equal(resumed['kept'][name], uninterrupted['kept'][name])
+
+
+@pytest.mark.parametrize('above, iterations', [(1e-3, 2), (-1e-3, 3)])
+def test_the_training_stops_only_if_the_interval_of_the_predicted_change_is_high_enough(env, above, iterations):
+    mean, half_width = new_agent(env).train(**settings(env, max_iterations=2))['log'][1]['predicted_change']
+    result = new_agent(env).train(**settings(env, max_iterations=3, least_decrease=half_width - mean + above))
+    assert half_width > 0.1 and result['iteration'] == iterations and result['finished']
 
 
 def test_training_lowers_the_policy_cost(env):
     result = new_agent(env).train(**settings(
-        env, sample_path_number=64, sample_path_proposal=proposal(env.discount_factor), heldout_path_number=256,
-        sampling_interval=4, max_iterations=2, policy_epochs=10, value_epochs=2, value_learning_rate=3e-3,
+        env, sample_path_number=64, sample_path_proposal=proposal(env.discount_factor), sampling_interval=4,
+        branch_interval=1, compared_number=8, value_epochs=4, policy_epochs=10, value_learning_rate=3e-3,
         batch_size=64))
-    first, second = result['log']
-    assert first['accepted'] and second['accepted']
-    assert second['heldout_cost'] < 0.8 * (first['heldout_cost'] - first['heldout_change'])
+    agent, sampler = new_agent(env), initial_state_sampler(env)
+    scenarios, costs = agent.scenarios(proposal(env.discount_factor), 9, sampler(9, 256)), []
+    for policy_coefficients, value_coefficients in result['iteration_coefficients']:
+        load_network_coefficients(agent.policy_network, policy_coefficients)
+        if value_coefficients is not None:
+            load_network_coefficients(agent.value_network, value_coefficients)
+        costs.append(agent.path_costs(agent.compiled_policy(value_coefficients is not None), scenarios).mean())
+    assert costs[1] < 0.95 * costs[0] and min(costs[2:]) < min(costs[1], 0.8 * costs[0])
 
 
-def test_each_fit_takes_its_own_epochs_and_learning_rate(env, monkeypatch):
+def test_the_fits_have_their_own_epochs_batch_sizes_and_learning_rates(env, monkeypatch):
     calls = []
     monkeypatch.setattr(
         CoupledRolloutSolver, '_minimize', lambda self, loss, network, size, epochs, batch_size, learning_rate:
         calls.append((network is self.value_network, epochs, batch_size, learning_rate)))
-    new_agent(env).train(**settings(env, max_iterations=1, value_epochs=3, value_learning_rate=0.1,
-                                    policy_learning_rate=0.2))
-    assert calls == [(True, 3, 32, 0.1), (False, 2, 32, 0.2)]
-
-
-def test_line_6_takes_uncovered_states_after_the_first_iteration(env, monkeypatch):
-    replace_path_costs(monkeypatch, [100, 90, 80, 70])
-    found, updates = record_calls(monkeypatch, 'uncovered_states'), record_calls(monkeypatch, 'policy_update')
-    minimized = []
-    minimize = CoupledRolloutSolver._minimize
-    monkeypatch.setattr(CoupledRolloutSolver, '_minimize', lambda self, loss, network, size, *arguments: (
-        minimized.append(size), minimize(self, loss, network, size, *arguments)))
-    log = new_agent(env).train(**settings(env))['log']
-    assert len(updates) == 3 and len(found) == 2
-    uncovered = [0] + [len(states) for _, _, states in found]
-    assert minimized[1::2] == [row['sampled_states'] + number for row, number in zip(log, uncovered)]
-
-
-def test_the_heldout_and_the_other_paths_are_drawn_once_and_are_none_of_the_training(env, monkeypatch):
-    sampler, blocks, numbers = initial_state_sampler(env), [], []
-
-    def recording(iteration, size):
-        blocks.append((iteration * size, (iteration + 1) * size))
-        return sampler(iteration, size)
-
-    scenarios = AtomicValueAgent.scenarios
-    monkeypatch.setattr(AtomicValueAgent, 'scenarios', lambda self, proposal, number, initial_states: (
-        numbers.append(number), scenarios(self, proposal, number, initial_states))[1])
-    new_agent(env).train(**settings(env, initial_state_sampler=recording, heldout_path_number=20))
-    others = [block for block in blocks if block[1] - block[0] == 20]
-    training = [block for block in blocks if block[1] - block[0] == 8]
-    assert len(others) == len(set(others)) == 2 and len(set(training)) == 3
-    assert min(others)[0] >= max(end for _, end in training)
-    assert len(numbers) == len(set(numbers)) == 5
+    new_agent(env).train(**settings(env, max_iterations=3, value_epochs=4, value_batch_size=16,
+                                    value_learning_rate=0.1, policy_learning_rate=0.2))
+    assert calls == [(True, 1, 32, 0.1), (False, 2, 32, 0.2), (True, 4, 16, 0.1), (False, 2, 32, 0.2)]
 
 
 def test_a_truncated_sample_path_is_an_error(env):
@@ -385,7 +366,7 @@ def test_a_truncated_sample_path_is_an_error(env):
 
 @pytest.mark.parametrize('changes, message', [
     ({'sampling_interval': 0}, 'sampling_interval'), ({'branch_interval': 0}, 'branch_interval'),
-    ({'heldout_path_number': 1}, 'heldout_path_number'), ({'sampling_interval': 10 ** 9}, 'No atomic state')])
+    ({'compared_number': 0}, 'compared_number'), ({'sampling_interval': 10 ** 9}, 'No atomic state')])
 def test_wrong_settings_are_errors(env, changes, message):
     with pytest.raises(ValueError, match=message):
         new_agent(env).train(**settings(env, **changes))

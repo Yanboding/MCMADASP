@@ -54,43 +54,38 @@ def worker_pool(workers):
 
 
 def policy_costs(agent, coefficients, paths, pool):
-    """The policy cost of the policy with the coefficients on every path."""
+    """The policy cost of the policy with the coefficients on every path. For a training with coupled rollouts, these
+    are the coefficients of the policy network and of the value network (None for the greedy policy), and the policy is
+    the one that the training followed."""
     states, lengths, arrivals, weights = paths
     if pool is None:
-        load_network_coefficients(agent.policy_network, coefficients)
+        with_value = coefficients[1] is not None
+        load_network_coefficients(agent.policy_network, coefficients[0])
+        if with_value:
+            load_network_coefficients(agent.value_network, coefficients[1])
         periods, borders = torch.arange(weights.shape[1]) < lengths[:, None], np.append(0, np.cumsum(lengths.numpy()))
-        return agent.path_costs(agent.policy_network, (
+        return agent.path_costs(agent.compiled_policy(with_value), (
             agent.rows(states), borders, arrivals[periods].numpy().astype(np.int16), weights[periods].numpy()))
     chunks = torch.arange(len(states)).split(CHUNK_PATHS)
     return torch.cat(pool.map(_path_costs, [(coefficients, chunk) for chunk in chunks], chunksize=1)).numpy()
 
 
-def same_coefficients(first, second):
-    return first.keys() == second.keys() and all(np.array_equal(first[name], second[name]) for name in first)
-
-
 def iteration_costs(records, training_experiment_name, training_uid, workers):
     with open(run._atomic_policy_file(training_experiment_name, training_uid), 'rb') as handle:
         saved = pickle.load(handle)
-    coefficients = saved['iteration_coefficients'] + [saved['policy_coefficients']]
+    coefficients, best = saved['iteration_coefficients'], saved['policy_coefficients']
     env = get_config_by_type('infinite_custom', args=records[0]['env_args']).env
     agent = run.build_atomic_policy_agent(env, training_experiment_name, training_uid, iteration=1)
     paths = sample_paths(records)
     if saved['record']['agent_args']['agent_name'] == 'atomic_coupled_rollouts':
         import numba
         numba.set_num_threads(min(workers, numba.config.NUMBA_NUM_THREADS))
-        pool = None
+        pool, best = None, (best, saved['value_coefficients'])
     else:
         _SHARED.update(agent=agent, paths=paths)
         pool = worker_pool(workers)
     try:
-        costs = []
-        for iteration, iteration_coefficients in enumerate(coefficients):
-            if iteration and same_coefficients(iteration_coefficients, coefficients[iteration - 1]):
-                costs.append(costs[-1])
-            else:
-                costs.append(policy_costs(agent, iteration_coefficients, paths, pool))
-        return np.array(costs)
+        return np.array([policy_costs(agent, policy, paths, pool) for policy in [*coefficients, best]])
     finally:
         if pool is not None:
             pool.close()

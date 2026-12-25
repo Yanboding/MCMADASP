@@ -226,12 +226,15 @@ def build_atomic_policy_agent(env, training_experiment_name, training_uid, itera
         import numba
         from decision_maker.atomic_value_agent import AtomicValueAgent
         numba.set_num_threads(1)
+        value_coefficients = saved['value_coefficients']
+        if iteration is not None:
+            policy_coefficients, value_coefficients = policy_coefficients
         return AtomicValueAgent(
             env,
             discount_factor=env.discount_factor,
             policy_network_spec=training_agent_args['policy_network_spec'],
             policy_coefficients=policy_coefficients,
-            value_coefficients=saved['value_coefficients'] if iteration is None else None,
+            value_coefficients=value_coefficients,
             seed=training_agent_args['seed'],
         )
     return AtomicActionAgent(

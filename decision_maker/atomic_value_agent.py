@@ -3,8 +3,8 @@ import numpy as np
 import torch
 
 from decision_maker.atomic_action_agent import _POLICY_NETWORK_STREAM, _VALUE_NETWORK_STREAM, AtomicActionAgent
-from decision_maker.greedy_simulation import (Network, action_value_gradients, action_values, costs_to_go,
-                                              problem_arrays, simulated_paths)
+from decision_maker.greedy_simulation import (Network, best_decision, compiled_network, next_value, problem_arrays,
+                                              simulated_paths)
 from decision_maker.network import state_feature_size
 from decision_maker.network.standardized_mlp import StandardizedMLP
 from importance_sampling import Terminal
@@ -15,27 +15,13 @@ from metaheuristic_algorithm.ppo_solver import (_with_update_threads, available_
 _ARRIVAL_STREAM = 11
 
 
-class ActionValues(torch.autograd.Function):
-    """The compiled action values, with their compiled gradient with respect to the arrays of the network."""
-
-    def forward(context, states, feasible, problem, *arrays):
-        network = Network(*(np.ascontiguousarray(part, np.float32) for part in arrays))
-        context.arguments = states, feasible, network, problem
-        return torch.from_numpy(action_values(*context.arguments))
-
-    def backward(context, slopes):
-        states, feasible, network, problem = context.arguments
-        gradients = action_value_gradients(states, slopes.numpy() * feasible, network, problem,
-                                           numba.get_num_threads())
-        return None, None, None, *map(torch.from_numpy, gradients)
-
-
 class AtomicValueAgent(AtomicActionAgent):
-    """The greedy policy of equation (1). With value_coefficients, solve() instead selects the atomic action with the
-    lowest G_theta of equation (2), as the policy that the training returns."""
+    """The policy of the last line of Algorithm 1: the greedy policy of equation (1) or, with value_coefficients, the
+    best decision that starts with any feasible atomic action and goes on with the greedy ones, after the changes of one
+    or two patients at a time that V_theta calls for."""
 
     def __init__(self, env, discount_factor, policy_network_spec, policy_coefficients=None, value_coefficients=None,
-                 seed=0, arrival_sample_number=64):
+                 seed=0, arrival_sample_number=4096):
         if len(policy_network_spec.get('hidden_sizes', [])) != 1 or policy_network_spec.get('activation') != 'relu':
             raise ValueError(f"The policy network of AtomicValueAgent needs one hidden layer and the activation relu, "
                              f"got {policy_network_spec}.")
@@ -46,19 +32,18 @@ class AtomicValueAgent(AtomicActionAgent):
                                    env.overtime_cost_coeffs[0], np.random.default_rng([self.seed, 0, stream]))
 
         self.policy_network, self.value_network = network(2, _POLICY_NETWORK_STREAM), network(1, _VALUE_NETWORK_STREAM)
+        self.problem = problem_arrays(env, discount_factor)
+        self.action_inputs = np.pad(self.booking_state_changes_numpy, ((0, 1), (0, 0))).astype(np.float32)
+        self.sampled_arrivals = self.arrival_vectors(np.random.default_rng([self.seed, 0, _ARRIVAL_STREAM]),
+                                                     arrival_sample_number)
         if policy_coefficients is not None:
             load_network_coefficients(self.policy_network, policy_coefficients)
-        self.arrival_sample_number = arrival_sample_number
-        self.problem = problem_arrays(env, discount_factor)
-        self.look_ahead = None
         if value_coefficients is not None:
             load_network_coefficients(self.value_network, value_coefficients)
-            self.look_ahead = (self.arrival_vectors(np.random.default_rng([self.seed, 0, _ARRIVAL_STREAM])),
-                               self.compiled(self.policy_network), self.compiled(self.value_network))
+        self.policy = self.compiled_policy(value_coefficients is not None)
 
-    def arrival_vectors(self, rng):
-        """New arrival vectors. The mean over them replaces the expectation of equation (2)."""
-        return self.env.arrival_generator.rvs(self.arrival_sample_number, rng).astype(np.float32)
+    def arrival_vectors(self, rng, number):
+        return self.env.arrival_generator.rvs(number, rng).astype(np.float32)
 
     def rows(self, states):
         """The states (u, v, w) as rows (slots booked by day, waiting patients by type) of the compiled simulation."""
@@ -73,19 +58,35 @@ class AtomicValueAgent(AtomicActionAgent):
         overtime = torch.clamp(booked - self.env.regular_capacity, min=0.0)
         return torch.cat([booked - overtime, overtime, waiting], dim=-1)
 
-    def arrays(self, network):
-        """The arrays of the compiled network as functions of the coefficients."""
-        weights = (network[0].weight / network.scale).double().T
-        regular, overtime, waiting = weights.split(self.state_sizes)
-        actions = self.booking_state_changes @ weights
-        return Network(
-            bias=network[0].bias - network.mean.double() @ weights, slots=regular, overtime=overtime - regular,
-            waiting=waiting, actions=torch.cat([actions, torch.zeros_like(actions[:1])]),
-            outputs=network.unit_cost * network[2].weight, constants=network.unit_cost * network[2].bias)
+    def coefficients(self, network):
+        """A copy of the coefficients of a network: the bias of the hidden units, their weights for every input and
+        their weights in every output, one after the other in the rows, and the constants of the outputs."""
+        rows = torch.cat([network[0].bias[None], network[0].weight.T, network[2].weight])
+        return rows.detach().numpy(), network[2].bias.detach().numpy().copy()
 
-    def compiled(self, network):
-        """The network for the compiled simulation."""
-        return Network(*(np.ascontiguousarray(part.detach(), np.float32) for part in self.arrays(network)))
+    def load(self, network, rows, constants):
+        """Puts such coefficients into the network."""
+        with torch.no_grad():
+            for parameter, values in zip(network.parameters(), (
+                    rows[1:-len(constants)].T, rows[0], rows[-len(constants):], constants)):
+                parameter.copy_(torch.from_numpy(values))
+
+    def compiled(self, network, coefficients=None):
+        """The Network of the network, or of other coefficients of it. Only the policy network needs actions."""
+        rows, constants = coefficients or self.coefficients(network)
+        action_inputs = self.action_inputs if network is self.policy_network else self.action_inputs[:0]
+        return compiled_network(rows, constants, *self.standardization(network), action_inputs,
+                                self.env.planning_horizon)
+
+    def standardization(self, network):
+        return network.mean.numpy(), network.scale.numpy(), np.float32(network.unit_cost)
+
+    def compiled_policy(self, with_value):
+        """The policy of the two networks for the compiled simulation. Without a value, it is the greedy policy."""
+        value_network = self.compiled(self.value_network)
+        if not with_value:
+            value_network = Network(*(part[..., :0] for part in value_network))
+        return self.compiled(self.policy_network), next_value(value_network, self.sampled_arrivals, self.problem)
 
     def feasible_bookings(self, rows):
         return self._feasible(self.tensors(rows)).numpy()[:, :self.end_of_period_action]
@@ -103,49 +104,25 @@ class AtomicValueAgent(AtomicActionAgent):
                 np.concatenate([path.arrivals for path in paths]).astype(np.int16),
                 np.concatenate([path.likelihood_ratios for path in paths]))
 
-    def path_costs(self, policy_network, scenarios):
-        """The policy cost of the policy with this network on every sample path."""
+    def path_costs(self, policy, scenarios):
+        """The policy cost of a compiled policy on every sample path."""
         initial_rows, borders, arrivals, likelihood_ratios = scenarios
-        _, _, costs = simulated_paths(initial_rows, borders, arrivals, self.compiled(policy_network), self.problem)
+        costs = simulated_paths(initial_rows, borders, arrivals, *policy, self.problem)[-1]
         return np.add.reduceat(likelihood_ratios * costs, borders[:-1])
 
-    def train(self, sample_path_number, sample_path_proposal, initial_state_sampler, sampling_interval, branch_interval,
-              heldout_path_number, max_iterations=100, update_threads=None, **settings):
+    def train(self, sample_path_number, sample_path_proposal, initial_state_sampler, update_threads=None, **settings):
         """Trains the policy by CoupledRolloutSolver and returns its state. settings: the other arguments of solve."""
-        if min(sampling_interval, branch_interval, heldout_path_number - 1) < 1:
-            raise ValueError(f"sampling_interval and branch_interval must be at least 1 and heldout_path_number at "
-                             f"least 2, got {sampling_interval}, {branch_interval} and {heldout_path_number}.")
-
         def draw_scenarios(iteration):
             return self.scenarios(sample_path_proposal, iteration, initial_state_sampler(iteration, sample_path_number))
 
-        # No iteration has the number or the initial states of the held-out or the other scenarios.
-        block = int(np.ceil((max_iterations + 1) * sample_path_number / heldout_path_number))
-        heldout_scenarios = self.scenarios(sample_path_proposal, 0, initial_state_sampler(block, heldout_path_number))
-        other_scenarios = self.scenarios(sample_path_proposal, max_iterations + 1,
-                                         initial_state_sampler(block + 1, heldout_path_number))
         update_threads = update_threads or available_threads()
         numba.set_num_threads(min(update_threads, numba.config.NUMBA_NUM_THREADS))
         solver = CoupledRolloutSolver(self)
-        return _with_update_threads(lambda: solver.solve(
-            draw_scenarios, heldout_scenarios, other_scenarios, sampling_interval, branch_interval, max_iterations,
-            **settings), update_threads)
+        return _with_update_threads(lambda: solver.solve(draw_scenarios, **settings), update_threads)
 
-    def _selected_action(self, state):
-        """The atomic action with the lowest Q_psi of equation (1) or, with value_coefficients, the lowest G_theta of
-        equation (2). The first output of the policy network at the next state is the value after a booking, and its
-        second output at the state the value after the end of the period."""
-        states, feasible = torch.from_numpy(state)[None, :], self._feasible_state(state)
-        actions = np.flatnonzero(feasible)
-        if self.look_ahead is None:
-            next_states, costs = self._book(states, actions[:-1])
-            values = torch.cat([
-                costs + self.policy_network(next_states)[:, 0],
-                states[:, -self.env.num_types:] @ self.postponing_costs + self.policy_network(states)[:, 1]])
-        else:
-            values = costs_to_go(self.rows(states), feasible[None], *self.look_ahead, self.problem)[0, actions]
-        return int(actions[values.argmin()])
-
-    def action_values(self, network, rows, feasible):
-        """Q_psi of equation (1) for every feasible atomic action of the states, and zero for the others."""
-        return ActionValues.apply(rows, feasible.numpy(), self.problem, *self.arrays(network))
+    def solve(self, state, t):
+        row = self.rows(torch.from_numpy(np.concatenate(state).astype(float))[None])[0]
+        cost, decision = best_decision(row, *self.policy, self.problem)
+        advance_scheduling_decision = decision[:-1].astype(int)
+        return (cost, (advance_scheduling_decision, self.regular_first_overtime(state, advance_scheduling_decision)),
+                {})

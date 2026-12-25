@@ -554,11 +554,10 @@ def atomic_policy_training_agent_args(env_args, overrides=None, method='atomic_p
     if 'value_network_spec' in inner:
         check_value_network_spec(inner['value_network_spec'])
     if method == 'atomic_coupled_rollouts':
-        intervals = inner['sampling_interval'], inner['branch_interval']
-        if not all(isinstance(interval, int) and interval >= 1 for interval in intervals):
-            raise ValueError("atomic_coupled_rollouts needs positive integers in --agent-args: every "
-                             "sampling_interval-th atomic state of the sample paths is a sampled state, and the "
-                             "branches start from every branch_interval-th sampled state.")
+        for name in ('sampling_interval', 'branch_interval', 'compared_number'):
+            if not (isinstance(inner[name], int) and inner[name] >= 1):
+                raise ValueError(f"atomic_coupled_rollouts needs a positive integer {name} in --agent-args, got "
+                                 f"{inner[name]}.")
     if inner['sample_path_length_proposal'] is None:
         inner['sample_path_length_proposal'] = {
             'type': 'geometric', 'discount_factor_proposal': env_args['discount_factor']}
