@@ -66,8 +66,7 @@ class CoupledRolloutSolver:
 
     def other_actions(self, scenarios, paths, other_ends, sampling_interval):
         """Line 4. Takes another action than the newest policy in the first state of every sampling_interval-th period
-        of its paths. Returns for every such state the new pair of states and one with different arrivals, and the
-        period in which the first one begins."""
+        of its paths. Returns the new pairs of states and the periods in which they begin."""
         borders, arrivals = scenarios[1:3]
         periods = np.arange(self.rng.integers(sampling_interval), len(arrivals), sampling_interval)
         bookable = self.agent.feasible_bookings(paths[0][periods]).any(axis=1)
@@ -89,17 +88,15 @@ class CoupledRolloutSolver:
 
     def coupled_rollouts(self, pairs, periods, scenarios):
         """Line 5. Follows the policy that line 3 kept from both states of the new pairs and of as many kept ones on the
-        same scenario until they meet, and for one period from those with different arrivals. A kept pair begins in a
-        random period. Returns the pairs of states on the way, the pairs in which their periods end, and how much more
-        the period of the first state costs."""
+        same scenario until they meet. A kept pair begins in a random period. Returns the pairs of states on the way,
+        the pairs in which their periods end, and how much more the period of the first state costs."""
         borders, arrivals = scenarios[1:3]
         if self.kept is not None:
             kept = self.kept[self.rng.permutation(len(self.kept))[:len(pairs)]]
             pairs = np.concatenate([pairs, kept])
             periods = np.append(periods, self.rng.integers(len(arrivals), size=len(kept)))
-        ends = np.stack([borders[np.searchsorted(borders, periods, side='right')], periods + 1], axis=1)
-        return simulated_branches(pairs.reshape(-1, *pairs.shape[2:]), np.repeat(periods, 2), ends.ravel(), self.paths,
-                                  arrivals, *self.policy, self.agent.problem)
+        ends = borders[np.searchsorted(borders, periods, side='right')]
+        return simulated_branches(pairs, periods, ends, self.paths, arrivals, *self.policy, self.agent.problem)
 
     def fit_value_function(self, pairs, last_pairs, costs, epochs, batch_size, learning_rate):
         """Line 5. Fits V_theta such that its one-period errors in the two states of a pair differ little. The gradient
@@ -121,9 +118,9 @@ class CoupledRolloutSolver:
         inputs of the first V_theta, and the states of the first paths those of the later ones. A fit starts from the
         coefficients of the policy that line 3 kept and makes `epochs` epochs with batch_size pairs per gradient step.
         The training stops at line 3 if the interval of the cost change that V_theta predicts lies above
-        -least_decrease, if the old policy is kept and the interval of the measured change lies below least_decrease,
-        or in iteration max_iterations. checkpoint saves the state after every iteration, from which a training
-        continues as if it had never stopped."""
+        -least_decrease and that of the measured change within least_decrease of the predicted one, if the old policy is
+        kept and the interval of the measured change lies below least_decrease, or in iteration max_iterations.
+        checkpoint saves the state after every iteration, from which a training continues as if it had never stopped."""
         if sampling_interval < 1:
             raise ValueError(f"sampling_interval must be at least 1, got {sampling_interval}.")
         if state is not None:
@@ -137,8 +134,9 @@ class CoupledRolloutSolver:
             if self.iteration == 1:
                 self.value_network.standardize(self.agent.tensors(scenarios[0]))
             paths, other_ends, (predicted, measured) = self.follow_policies(scenarios)
-            finished = (self.iteration == max_iterations or predicted[0] - predicted[1] >= -least_decrease
-                        or 0 < measured[0] <= least_decrease - measured[1])
+            margin = least_decrease - measured[1]
+            finished = (self.iteration == max_iterations or 0 < measured[0] <= margin
+                        or predicted[0] - predicted[1] >= -least_decrease and abs(measured[0] - predicted[0]) <= margin)
             if not finished:
                 pairs, periods = self.other_actions(scenarios, paths, other_ends, sampling_interval)
                 branches = self.coupled_rollouts(pairs, periods, scenarios)

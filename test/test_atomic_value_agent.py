@@ -270,10 +270,9 @@ def test_the_only_feasible_booking_is_drawn_if_the_policy_makes_it(env):
     assert seeded_other_action(0, row, *agent.policy, agent.problem) == env.num_types
 
 
-def drawn_for_a_pair(seed, arrival_number, *arguments):
+def drawn_for_a_pair(seed, *arguments):
     np.random.seed(seed)
-    return (np.random.randint(arrival_number), np.random.randint(arrival_number), np.random.random(),
-            other_action(*arguments))
+    return np.random.random(), other_action(*arguments)
 
 
 drawn_for_a_pair = numba.njit(drawn_for_a_pair)
@@ -286,19 +285,18 @@ def policy_paths(agent, borders):
     return arrivals, simulated_paths(states, borders, arrivals, *agent.policy, agent.problem)
 
 
-def test_new_pairs_are_those_after_another_action_and_the_policy_and_after_two_arrivals(env):
+def test_new_pairs_are_those_after_another_action_and_the_policy(env):
     agent, borders = make_agent(env), np.array([0, 60, 120, 180, 240])
     arrivals, paths = policy_paths(agent, borders)
     previous_ends = paths[1].copy()
     previous_ends[::2] = simulated_periods(paths[0][::2], *make_agent(env, seed=1).policy, agent.problem)[0]
     bookable = np.flatnonzero(agent.feasible_bookings(paths[0]).any(axis=1))
-    periods, kinds = np.setdiff1d(bookable[::3], borders[1:] - 1), []
+    periods, kinds = np.setdiff1d(bookable, borders[1:] - 1), []
     pairs, begins = new_pairs(periods, np.arange(len(periods)), paths, previous_ends, arrivals, *agent.policy,
                               agent.problem)
     for seed, (period, begin, pair) in enumerate(zip(periods, begins, pairs, strict=True)):
         state, last, previous_last = (agent.tensors(part[period][None])[0] for part in (*paths[:2], previous_ends))
-        *after, coin, action = drawn_for_a_pair(seed, len(arrivals), paths[0][period].astype(np.float32),
-                                                *agent.policy, agent.problem)
+        coin, action = drawn_for_a_pair(seed, paths[0][period].astype(np.float32), *agent.policy, agent.problem)
         if coin < 0.5 and not torch.equal(last, previous_last):
             kinds.append('previous')
             other = next_period(agent, previous_last, arrivals[period])
@@ -306,10 +304,8 @@ def test_new_pairs_are_those_after_another_action_and_the_policy_and_after_two_a
             kinds.append('booking')
             other = book(agent, state, action)[0]
         assert begin == period + (kinds[-1] == 'previous')
-        expected = [[other, agent.tensors(paths[0][begin][None])[0]],
-                    [next_period(agent, last, arrivals[k]) for k in after]]
-        for rows, states in zip(pair, expected):
-            np.testing.assert_array_equal(agent.tensors(rows).numpy(), torch.stack(states).numpy())
+        expected = torch.stack([other, agent.tensors(paths[0][begin][None])[0]])
+        np.testing.assert_array_equal(agent.tensors(pair).numpy(), expected.numpy())
     assert set(kinds) == {'previous', 'booking'}
 
 

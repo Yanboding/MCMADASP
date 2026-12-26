@@ -384,19 +384,14 @@ def other_action(state, network, value, problem):
 
 def new_pairs(periods, seeds, paths, other_ends, arrivals, network, value, problem):
     """From the first state of every period periods[n] of the paths of the policy, the pair of states to which another
-    action and the policy lead, and a pair of states in which the next period begins with two different arrivals. If
-    another policy ends the period in another state other_ends[periods[n]], its decision is the other action with
-    probability 1/2. Otherwise, it is an other_action, after which the period goes on. Returns the pairs, and the
-    period in which the first one of every n begins."""
+    action and the policy lead. If another policy ends the period in another state other_ends[periods[n]], its decision
+    is the other action with probability 1/2. Otherwise, it is an other_action, after which the period goes on. Returns
+    the pairs and the periods in which they begin."""
     states, last_states = paths[:2]
-    pairs, begins = np.empty((len(periods), 2, 2, states.shape[1]), np.int16), periods.copy()
+    pairs, begins = np.empty((len(periods), 2, states.shape[1]), np.int16), periods.copy()
     for n in numba.prange(len(periods)):
         np.random.seed(seeds[n])
         t = periods[n]
-        for k in range(2):
-            state = last_states[t].astype(np.float32)
-            start_period(state, arrivals[np.random.randint(len(arrivals))])
-            pairs[n, 1, k] = state
         if np.random.random() < 0.5 and np.any(other_ends[t] != last_states[t]):
             state = other_ends[t].astype(np.float32)
             start_period(state, arrivals[t])
@@ -404,7 +399,7 @@ def new_pairs(periods, seeds, paths, other_ends, arrivals, network, value, probl
         else:
             state = states[t].astype(np.float32)
             take(state, other_action(state, network, value, problem), problem)
-        pairs[n, 0, 0], pairs[n, 0, 1] = state, states[begins[n]]
+        pairs[n, 0], pairs[n, 1] = state, states[begins[n]]
     return pairs, begins
 
 

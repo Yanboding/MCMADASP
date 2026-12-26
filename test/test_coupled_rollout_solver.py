@@ -146,14 +146,11 @@ def test_line_5_follows_the_kept_policy_from_the_new_and_as_many_kept_pairs(env,
     solver.kept = solver.other_actions(scenarios, paths, other_ends, 1)[0]
     found = solver.coupled_rollouts(new, begins, scenarios)
     (pairs, periods, ends, *rest), = calls
-    followed = pairs.reshape(-1, 2, *pairs.shape[1:])
-    assert len(followed) == 2 * len(new) <= len(solver.kept)
-    np.testing.assert_array_equal(followed[:len(new)], new)
-    np.testing.assert_array_equal(periods[:2 * len(new):2], begins)
-    assert {*map(bytes, followed[len(new):])} <= {*map(bytes, solver.kept)}
-    np.testing.assert_array_equal(periods[::2], periods[1::2])
-    np.testing.assert_array_equal(ends[::2], [min(border for border in borders if border > t) for t in periods[::2]])
-    np.testing.assert_array_equal(ends[1::2], periods[1::2] + 1)
+    assert len(pairs) == 2 * len(new) <= len(solver.kept)
+    np.testing.assert_array_equal(pairs[:len(new)], new)
+    np.testing.assert_array_equal(periods[:len(new)], begins)
+    assert {*map(bytes, pairs[len(new):])} <= {*map(bytes, solver.kept)}
+    np.testing.assert_array_equal(ends, [min(border for border in borders if border > t) for t in periods])
     for part, again in zip(rest, (solver.paths, scenarios[2], *solver.policy, solver.agent.problem), strict=True):
         assert part is again
     for part, again in zip(found, simulated_branches(*calls[0]), strict=True):
@@ -191,9 +188,9 @@ def test_every_pair_is_kept_with_the_same_probability(env):
     for repetition in range(200):
         solver.rng, solver.kept, solver.added = np.random.default_rng(repetition), None, 0
         for iteration, number in enumerate(numbers):
-            solver.keep(np.full((number, 2, 2, 3), iteration, np.int16))
-            assert solver.kept.shape == (40, 2, 2, 3)
-        counts += np.bincount(solver.kept[:, 0, 0, 0], minlength=5)
+            solver.keep(np.full((number, 2, 3), iteration, np.int16))
+            assert solver.kept.shape == (40, 2, 3)
+        counts += np.bincount(solver.kept[:, 0, 0], minlength=5)
     np.testing.assert_allclose(counts / counts.sum(), numbers / 200, atol=4 * (0.21 / counts.sum()) ** 0.5)
 
 
@@ -232,7 +229,7 @@ def test_the_states_of_the_first_paths_standardize_the_network(env, monkeypatch)
 def test_the_new_pairs_are_kept_after_line_5_has_followed_the_earlier_ones(env, monkeypatch):
     actions, followed, kept = record_calls(monkeypatch, 'other_actions'), [], []
     monkeypatch.setattr(coupled_rollout_solver, 'simulated_branches', lambda pairs, *rest: (
-        followed.append(pairs.reshape(-1, 2, *pairs.shape[1:])) or simulated_branches(pairs, *rest)))
+        followed.append(pairs) or simulated_branches(pairs, *rest)))
     new_agent(env).train(**settings(env, checkpoint=lambda state: kept.append(state['kept'].copy())))
     assert len(followed) == len(actions) == 3
     for pairs, (_, (new, _)), kept_so_far in zip(followed, actions, [[], *kept]):
@@ -269,20 +266,16 @@ def test_a_continued_training_equals_an_uninterrupted_one(env):
     np.testing.assert_array_equal(resumed['kept'], uninterrupted['kept'])
 
 
-@pytest.mark.parametrize('above, iterations', [(1e-3, 2), (-1e-3, 3)])
-def test_the_training_stops_only_if_the_interval_of_the_predicted_change_is_high_enough(env, above, iterations):
-    mean, half_width = new_agent(env).train(**settings(env, max_iterations=2))['log'][1]['predicted_change']
-    result = new_agent(env).train(**settings(env, max_iterations=3, least_decrease=half_width - mean + above))
-    assert half_width > 0.1 and result['iteration'] == iterations and result['finished']
-
-
-@pytest.mark.parametrize('measured, iterations', [((2.0, 2.5), 2), ((3.0, 2.5), 3), ((-2.0, 2.5), 3)])
-def test_the_training_stops_if_the_old_policy_is_kept_and_hardly_cheaper(env, monkeypatch, measured, iterations):
+@pytest.mark.parametrize('predicted, measured, iterations', [
+    ((-3.0, 1.5), (-5.0, 2.5), 2), ((-4.0, 1.5), (-5.0, 2.5), 3), ((-3.0, 1.5), (-6.0, 2.5), 3),
+    ((3.0, 1.5), (0.0, 2.5), 3), ((-100.0, 1.0), (2.0, 2.5), 2), ((-100.0, 1.0), (3.0, 2.5), 3),
+    ((-100.0, 1.0), (-2.0, 2.5), 3)])
+def test_the_training_stops_if_the_policies_cost_the_same(env, monkeypatch, predicted, measured, iterations):
     method = CoupledRolloutSolver.follow_policies
 
     def follow_policies(self, scenarios):
         paths, other_ends, changes = method(self, scenarios)
-        return paths, other_ends, changes if self.iteration == 1 else ((-100.0, 1.0), measured)
+        return paths, other_ends, changes if self.iteration == 1 else (predicted, measured)
 
     monkeypatch.setattr(CoupledRolloutSolver, 'follow_policies', follow_policies)
     result = new_agent(env).train(**settings(env, max_iterations=3, least_decrease=5.0))
