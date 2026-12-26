@@ -644,7 +644,7 @@ def test_generation_rejects_an_unknown_activation(tmp_path, spec):
 COUPLED_STATE_KEYS = {'uid', 'record', 'policy_coefficients', 'iteration', 'finished', 'log', 'iteration_coefficients',
                       'new_coefficients', 'kept', 'added'}
 SMALL_COUPLED_AGENT_ARGS = {
-    'sample_path_length_proposal': {'type': 'geometric', 'discount_factor_proposal': 0.5},
+    'sample_path_length_proposal': {'type': 'geometric', 'discount_factor_proposal': 0.9},
     'value_network_spec': {'hidden_sizes': [8]},
     'sampling_interval': 4,
     'max_iterations': 3,

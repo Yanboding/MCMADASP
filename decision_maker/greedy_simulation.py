@@ -406,43 +406,64 @@ def other_action(state, network, value, problem):
     return others[(np.arange(1, 1 + len(others)) * np.random.exponential(1, len(others))).argmin()]
 
 
-def simulated_branches(periods, ends, seeds, paths, arrivals, network, value, problem):
-    """From the first state of every period periods[n] of the paths, follows the policy after an atomic action that does
-    not belong to its decision, until this branch meets the path or the path ends before the period ends[n]. paths are
-    the first and the last state and the cost of every period, and arrivals[t] the new patients after period t. The
-    pairs of states are those in which the branch and the path go on in the same period, and one in which the next
-    period begins with two different arrivals. Returns the pairs, the pairs of states in which the policy ends their
-    periods, and how much more the period of the first state costs."""
-    states, last_states, path_costs = paths
-    rows = np.append(0, np.cumsum(1 + ends - periods))
-    shape, end = (rows[-1], 2, states.shape[1]), problem.waiting_costs.size
-    pairs, last_pairs = np.empty(shape, np.int16), np.empty(shape, np.int16)
-    costs, used, order = np.empty(shape[0]), np.zeros(shape[0], np.bool_), np.random.permutation(len(periods))
-    for q in numba.prange(len(periods)):
-        n = order[q]
+def new_pairs(periods, seeds, paths, other_ends, arrivals, network, value, problem):
+    """From the first state of every period periods[n] of the paths of the policy, the pair of states to which another
+    action and the policy lead, and a pair of states in which the next period begins with two different arrivals. If
+    another policy ends the period in another state other_ends[periods[n]], its decision is the other action with
+    probability 1/2. Otherwise, it is an other_action, after which the period goes on. Returns the pairs, and the
+    period in which the first one of every n begins."""
+    states, last_states = paths[:2]
+    pairs, begins = np.empty((len(periods), 2, 2, states.shape[1]), np.int16), periods.copy()
+    for n in numba.prange(len(periods)):
         np.random.seed(seeds[n])
-        t, row, period_costs = periods[n], rows[n], np.empty(2)
+        t = periods[n]
         for k in range(2):
             state = last_states[t].astype(np.float32)
             start_period(state, arrivals[np.random.randint(len(arrivals))])
-            pairs[row, k] = state
-            period_costs[k] = finish_period(state, network, value, problem)[0]
-            last_pairs[row, k] = state
-        used[row], costs[row] = True, period_costs[0] - period_costs[1]
-        branch = states[t].astype(np.float32)
-        action = other_action(branch, network, value, problem)
-        take(branch, action, problem)
-        if action == end:
-            start_period(branch, arrivals[t])
-            t += 1
-        while t < ends[n] and np.any(branch != states[t]):
+            pairs[n, 1, k] = state
+        if np.random.random() < 0.5 and np.any(other_ends[t] != last_states[t]):
+            state = other_ends[t].astype(np.float32)
+            begins[n] += 1
+        else:
+            state = states[t].astype(np.float32)
+            action = other_action(state, network, value, problem)
+            take(state, action, problem)
+            begins[n] += action == problem.waiting_costs.size
+        if begins[n] > t:
+            start_period(state, arrivals[t])
+        pairs[n, 0, 0], pairs[n, 0, 1] = state, states[begins[n]]
+    return pairs, begins
+
+
+def simulated_branches(pairs, periods, ends, paths, arrivals, network, value, problem):
+    """Follows the policy from both states of pairs[n], with the arrivals of the paths from period periods[n] on, until
+    the two branches meet or before period ends[n]. A state on the paths, which are those of this policy, needs no new
+    decision. Returns the pairs of states on the way, the pairs in which their periods end, and how much more the
+    period of the first state costs."""
+    states, last_states, path_costs = paths
+    rows = np.append(0, np.cumsum(ends - periods))
+    shape = rows[-1], 2, states.shape[1]
+    first_states, final_states = np.empty(shape, np.int16), np.empty(shape, np.int16)
+    costs, used, order = np.empty(shape[0]), np.zeros(shape[0], np.bool_), np.random.permutation(len(periods))
+    for q in numba.prange(len(periods)):
+        n = order[q]
+        branches, period_costs, row = pairs[n].astype(np.float32), np.empty(2), rows[n]
+        for t in range(periods[n], ends[n]):
+            if not np.any(branches[0] != branches[1]):
+                break
+            first_states[row] = branches
+            for k in range(2):
+                if np.any(branches[k] != states[t]):
+                    period_costs[k] = finish_period(branches[k], network, value, problem)[0]
+                else:
+                    branches[k] = last_states[t]
+                    period_costs[k] = path_costs[t]
+            final_states[row] = branches
+            used[row], costs[row] = True, period_costs[0] - period_costs[1]
+            for k in range(2):
+                start_period(branches[k], arrivals[t])
             row += 1
-            used[row], pairs[row, 0], pairs[row, 1] = True, branch, states[t]
-            costs[row] = finish_period(branch, network, value, problem)[0] - path_costs[t]
-            last_pairs[row, 0], last_pairs[row, 1] = branch, last_states[t]
-            start_period(branch, arrivals[t])
-            t += 1
-    return pairs[used], last_pairs[used], costs[used]
+    return first_states[used], final_states[used], costs[used]
 
 
 def one_period_errors(first_states, last_states, costs, network, value, problem):
@@ -575,6 +596,7 @@ start_period = numba.njit(start_period, error_model='numpy', cache=True)
 other_action = numba.njit(other_action, error_model='numpy', cache=True)
 simulated_paths = numba.njit(simulated_paths, parallel=True, error_model='numpy', cache=True)
 simulated_periods = numba.njit(simulated_periods, parallel=True, error_model='numpy', cache=True)
+new_pairs = numba.njit(new_pairs, parallel=True, error_model='numpy', cache=True)
 simulated_branches = numba.njit(simulated_branches, parallel=True, error_model='numpy', cache=True)
 one_period_errors = numba.njit(one_period_errors, parallel=True, error_model='numpy', cache=True)
 best_decision = numba.njit(best_decision, error_model='numpy', cache=True)
