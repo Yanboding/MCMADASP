@@ -30,14 +30,13 @@ def initial_states(env, size):
     return torch.from_numpy(np.array([np.concatenate(env.generate_initial_state()) for _ in range(size)], dtype=float))
 
 
-def make_agent(env, seed=0, scale=20, linear=False, **changes):
+def make_agent(env, seed=0, linear=False, **changes):
     """An agent with random coefficients. Standardized inputs, and values as large as the costs of a few patients, let
-    the policy book on many days and, with a larger scale, end periods with patients left. linear: every unit of
-    V_theta is above 0."""
+    the policy book on many days. linear: every unit of V_theta is above 0."""
     agent = AtomicValueAgent(env, env.discount_factor, NETWORK_SPEC, seed=seed)
     agent.value_network.standardize(initial_states(env, 32))
     with torch.no_grad():
-        agent.value_network[2].weight *= scale * env.booking_window_size
+        agent.value_network[2].weight *= 20 * env.booking_window_size
         if linear:
             agent.value_network[0].bias += 1000
     return AtomicValueAgent(env, env.discount_factor, NETWORK_SPEC, network_coefficients(agent.value_network),
@@ -159,28 +158,24 @@ def test_an_atomic_action_changes_the_state_and_costs_what_the_definitions_say(e
     agent = make_agent(env)
     for state in initial_states(env, 4):
         row = agent.rows(state[None])[0].astype(np.float32)
-        assert take(row, agent.end_of_period_action, agent.problem) == pytest.approx(
-            float(agent.postponing_costs @ state[-env.num_types:]))
-        np.testing.assert_array_equal(row, agent.rows(state[None])[0])
         for action in enumerated_booking_values(agent, state):
             changed, (after, cost) = row.copy(), book(agent, state, action)
             assert take(changed, action, agent.problem) == pytest.approx(cost, rel=1e-5)
             np.testing.assert_array_equal(changed, agent.rows(after[None])[0])
 
 
-def test_the_greedy_decision_ends_the_period_after_the_cheapest_booking(env):
-    agent, numbers = make_agent(env, scale=400), []
-    for state in initial_states(env, 6):
+def test_the_greedy_decision_books_until_nobody_can_be_booked(env):
+    """In half of the states only the first day has free slots, so that patients are left."""
+    agent, left = make_agent(env), 0
+    rows = agent.rows(initial_states(env, 6))
+    rows[3:, 1:env.planning_horizon] = env.regular_capacity + env.overtime_capacity
+    for row, state in zip(rows.astype(np.float32), agent.tensors(rows)):
         actions, way = greedy_way(agent, state)
-        decisions = [decision_of(agent, actions[:k], after[-env.num_types:]) for k, after in enumerate(way)]
-        totals = [total_cost(agent, state, decision) for decision in decisions]
-        row = agent.rows(state[None])[0].astype(np.float32)
-        found = greedy_decision(row, *fine_policy(agent), agent.problem)
-        assert total_cost(agent, state, found) == pytest.approx(min(totals), rel=1e-5)
-        assert any(np.array_equal(found, decision) for decision in decisions)
-        np.testing.assert_array_equal(row, agent.rows(cost_and_end(agent, state, found)[1][None])[0])
-        numbers.append((int(found[:-1].sum()), len(actions)))
-    assert any(0 < number < most for number, most in numbers)
+        found = greedy_decision(row, agent.policy[0], agent.problem)
+        np.testing.assert_array_equal(found, decision_of(agent, actions, way[-1][-env.num_types:]))
+        np.testing.assert_array_equal(row, agent.rows(way[-1][None])[0])
+        left += found[-1].sum()
+    assert left
 
 
 def test_the_next_value_is_the_mean_of_the_value_network_over_the_arrivals(env):
@@ -208,7 +203,7 @@ def test_the_policy_changes_the_greedy_decision_as_long_as_one_or_two_patients_l
     agent, changed = make_agent(env, linear=True, arrival_sample_number=8), 0
     for before in initial_states(env, 6):
         row = agent.rows(before[None])[0]
-        first = greedy_decision(row.astype(np.float32), *agent.policy, agent.problem)
+        first = greedy_decision(row.astype(np.float32), agent.policy[0], agent.problem)
         after = row.astype(np.float32)
         cost, decision = finish_period(after, *agent.policy, agent.problem)
         lowest = total_cost(agent, before, decision)
@@ -250,19 +245,29 @@ def seeded_other_action(seed, *arguments):
 seeded_other_action = numba.njit(seeded_other_action)
 
 
-def test_another_atomic_action_is_drawn_by_its_rank_and_the_end_of_the_period_is_the_first(env):
-    agent, ended = make_agent(env), []
+def test_another_booking_is_drawn_by_its_rank(env):
+    agent = make_agent(env)
     for state in initial_states(env, 6):
         row, values = agent.rows(state[None])[0].astype(np.float32), enumerated_booking_values(agent, state)
         booked = finish_period(row.copy(), *agent.policy, agent.problem)[1][:-1].ravel()
-        ended.append(not booked.any())
-        others = [agent.end_of_period_action][ended[-1]:] + [a for a in sorted(values, key=values.get) if not booked[a]]
+        ranked = sorted(values, key=values.get)
+        others = [a for a in ranked if not booked[a]] or ranked
         drawn = np.array([seeded_other_action(seed, row, *agent.policy, agent.problem) for seed in range(2000)])
         places = 1 / np.arange(1, 1 + len(others))
         frequencies = [np.mean(drawn == action) for action in others]
         assert set(drawn) <= set(others)
         np.testing.assert_allclose(frequencies, places / places.sum(), atol=4 * (0.25 / len(drawn)) ** 0.5)
-    assert not all(ended)
+
+
+def test_the_only_feasible_booking_is_drawn_if_the_policy_makes_it(env):
+    agent = make_agent(env)
+    row = np.zeros(env.planning_horizon + env.num_types, np.float32)
+    row[:env.planning_horizon] = env.regular_capacity + env.overtime_capacity
+    row[1:1 + np.count_nonzero(agent.problem.treatments[0])] = 0
+    row[env.planning_horizon] = 1
+    values = booking_values(row, units_at(row, agent.policy[0], agent.problem), agent.policy[0], agent.problem)
+    assert np.flatnonzero(values < np.inf).tolist() == [env.num_types]
+    assert seeded_other_action(0, row, *agent.policy, agent.problem) == env.num_types
 
 
 def drawn_for_a_pair(seed, arrival_number, *arguments):
@@ -297,18 +302,15 @@ def test_new_pairs_are_those_after_another_action_and_the_policy_and_after_two_a
         if coin < 0.5 and not torch.equal(last, previous_last):
             kinds.append('previous')
             other = next_period(agent, previous_last, arrivals[period])
-        elif action == agent.end_of_period_action:
-            kinds.append('end')
-            other = next_period(agent, state, arrivals[period])
         else:
             kinds.append('booking')
             other = book(agent, state, action)[0]
-        assert begin == period + (kinds[-1] != 'booking')
+        assert begin == period + (kinds[-1] == 'previous')
         expected = [[other, agent.tensors(paths[0][begin][None])[0]],
                     [next_period(agent, last, arrivals[k]) for k in after]]
         for rows, states in zip(pair, expected):
             np.testing.assert_array_equal(agent.tensors(rows).numpy(), torch.stack(states).numpy())
-    assert set(kinds) == {'previous', 'end', 'booking'}
+    assert set(kinds) == {'previous', 'booking'}
 
 
 def test_the_policy_is_followed_from_both_states_of_a_pair_until_they_meet(env):

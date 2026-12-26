@@ -1,10 +1,9 @@
 """The atomic MDP under the policy of Algorithm 1, compiled with numba. A state is a row: the slots booked by day, where
 those above the regular capacity are overtime, and the waiting patients by type. The atomic action
-day * number of types + i books a patient of type i from this day on, and the largest one ends the period. The policy
-books one patient after the other, each time with the lowest atomic cost plus V_theta after it, until nobody can be
-booked. It ends the period after the booking for which its cost plus the mean of V_theta after it is the lowest, and
-then changes the days of one or of two patients at a time, as long as this lowers the sum. A decision is an array:
-decision[n, i] patients of type i are booked on day n and, in its last row, wait."""
+day * number of types + i books a patient of type i from this day on. The policy books one patient after the other,
+each time with the lowest atomic cost plus V_theta after it, until nobody can be booked, and then changes the days of
+one or of two patients at a time, as long as this lowers the cost of the period plus the mean of V_theta after it. A
+decision is an array: decision[n, i] patients of type i are booked on day n and, in its last row, wait."""
 from collections import namedtuple
 
 import numba
@@ -22,8 +21,8 @@ Network = namedtuple('Network', 'bias weights actions output')
 NextValue = namedtuple('NextValue', 'bias weights actions lowest rates levels rises')
 # treatments[i, j]: the slots of a treatment of type i on its day j. patient_slots[n, i] and patient_costs[n, i]: the
 # slots by day and the cost of a patient of type i booked on day n and, for the last n, of one who waits.
-Problem = namedtuple('Problem', 'treatments waiting_costs overtime_costs postponing_costs regular_capacity capacity '
-                                'discount_factor patient_slots patient_costs')
+Problem = namedtuple('Problem', 'treatments waiting_costs overtime_costs regular_capacity capacity discount_factor '
+                                'patient_slots patient_costs')
 
 
 def problem_arrays(env, discount_factor):
@@ -31,7 +30,7 @@ def problem_arrays(env, discount_factor):
     patient_slots = np.zeros((window + 1, env.num_types, env.planning_horizon))
     for n in range(window):
         patient_slots[n, :, n:n + treatments.shape[1]] = treatments
-    arrays = (treatments, env.waiting_cost_coeffs, env.overtime_cost_coeffs, env.postponing_cost_coeffs, patient_slots,
+    arrays = (treatments, env.waiting_cost_coeffs, env.overtime_cost_coeffs, patient_slots,
               np.vstack([env.waiting_cost_coeffs, env.postponing_cost_coeffs]))
     *arrays, patient_slots, patient_costs = (np.ascontiguousarray(part, np.float32) for part in arrays)
     return Problem(*arrays, np.float32(env.regular_capacity), np.float32(env.regular_capacity + env.overtime_capacity),
@@ -169,11 +168,8 @@ def booking_values(state, units, network, problem):
 
 
 def take(state, action, problem):
-    """Takes an atomic action and returns its cost. The end of the period leaves the state as it is."""
-    horizon = len(problem.overtime_costs)
-    if action == problem.waiting_costs.size:
-        return dot(state[horizon:], problem.postponing_costs)
-    day, i = divmod(action, len(problem.treatments))
+    """Takes an atomic action and returns its cost."""
+    horizon, (day, i) = len(problem.overtime_costs), divmod(action, len(problem.treatments))
     added = problem.patient_slots[day, i]
     cost = problem.waiting_costs[day, i] + overtime_cost(state[:horizon], added, problem.overtime_costs, problem)
     state[:horizon] += added
@@ -181,40 +177,20 @@ def take(state, action, problem):
     return cost
 
 
-def greedy_bookings(state, network, problem):
-    """Books one patient after the other, always with the lowest of the booking_values, until nobody can be booked."""
-    bookings, units = [], units_at(state, network, problem)
+def greedy_decision(state, network, problem):
+    """Books one patient after the other, always with the lowest of the booking_values, until nobody can be booked. The
+    state becomes the one after these bookings."""
+    decision, units = np.zeros_like(problem.patient_costs), units_at(state, network, problem)
     while True:
         values = booking_values(state, units, network, problem)
         action = values.argmin()
         if values[action] == np.inf:
-            break
+            decision[-1] = state[len(problem.overtime_costs):]
+            return decision
         day, i = divmod(action, len(problem.treatments))
         add_booking(units, state, day, i, network, problem)
         take(state, action, problem)
-        bookings.append(action)
-    return np.array(bookings)
-
-
-def greedy_decision(state, network, value, problem):
-    """The greedy bookings up to the one after which the cost of the period plus the mean of V_theta after it is the
-    lowest. The state becomes the one after them."""
-    bookings, end = greedy_bookings(state.copy(), network, problem), problem.waiting_costs.size
-    after, units, cost = state.copy(), units_at(state, value, problem), 0.0
-    decision = np.zeros_like(problem.patient_costs)
-    lowest, number = take(after, end, problem) + mean_after(units, value), 0
-    for k in range(len(bookings)):
-        day, i = divmod(bookings[k], len(problem.treatments))
-        cost += add_booking(units, after, day, i, value, problem)
-        take(after, bookings[k], problem)
-        total = cost + take(after, end, problem) + mean_after(units, value)
-        if total < lowest:
-            lowest, number = total, k + 1
-    for action in bookings[:number]:
-        take(state, action, problem)
-        decision.ravel()[action] += 1
-    decision[-1] = state[len(problem.overtime_costs):]
-    return decision
+        decision[day, i] += 1
 
 
 def overtime_cost(slots, added, prices, problem):
@@ -351,7 +327,7 @@ def finish_period(state, network, value, problem):
     it."""
     horizon = len(problem.overtime_costs)
     before = state[:horizon].copy()
-    decision = greedy_decision(state, network, value, problem)
+    decision = greedy_decision(state, network, problem)
     improve(state[:horizon], units_at(state, value, problem), decision, value, problem)
     state[horizon:] = decision[-1]
     return period_cost(before, state[:horizon], decision, problem), decision
@@ -394,15 +370,15 @@ def simulated_periods(states, network, value, problem):
 
 
 def other_action(state, network, value, problem):
-    """An atomic action that does not belong to the decision of the policy at a state: the end of the period or a
-    booking. They are ranked, the end of the period first and the feasible bookings by their booking_values, and the
-    one of rank r is drawn with probability proportional to 1 / r."""
-    end = problem.waiting_costs.size
+    """A booking that does not belong to the decision of the policy at a state, or that of the policy if no other one is
+    feasible. The bookings are ranked by their booking_values, and the one of rank r is drawn with probability
+    proportional to 1 / r."""
     values = booking_values(state, units_at(state, network, problem), network, problem)
-    ranked = np.append(end, np.argsort(values)[:np.count_nonzero(values < np.inf)])
-    own = finish_period(state.copy(), network, value, problem)[1].ravel()[:end + 1] > 0
-    own[end] = not np.any(own[:end])
+    ranked = np.argsort(values)[:np.count_nonzero(values < np.inf)]
+    own = finish_period(state.copy(), network, value, problem)[1].ravel()[:len(values)] > 0
     others = ranked[~own[ranked]]
+    if len(others) == 0:
+        others = ranked
     return others[(np.arange(1, 1 + len(others)) * np.random.exponential(1, len(others))).argmin()]
 
 
@@ -423,14 +399,11 @@ def new_pairs(periods, seeds, paths, other_ends, arrivals, network, value, probl
             pairs[n, 1, k] = state
         if np.random.random() < 0.5 and np.any(other_ends[t] != last_states[t]):
             state = other_ends[t].astype(np.float32)
+            start_period(state, arrivals[t])
             begins[n] += 1
         else:
             state = states[t].astype(np.float32)
-            action = other_action(state, network, value, problem)
-            take(state, action, problem)
-            begins[n] += action == problem.waiting_costs.size
-        if begins[n] > t:
-            start_period(state, arrivals[t])
+            take(state, other_action(state, network, value, problem), problem)
         pairs[n, 0, 0], pairs[n, 0, 1] = state, states[begins[n]]
     return pairs, begins
 
@@ -583,7 +556,6 @@ most_slots = numba.njit(most_slots, fastmath=True, error_model='numpy', cache=Tr
 booking_values = numba.njit(booking_values, error_model='numpy', cache=True)
 overtime_cost = numba.njit(overtime_cost, fastmath=True, error_model='numpy', cache=True)
 take = numba.njit(take, error_model='numpy', cache=True)
-greedy_bookings = numba.njit(greedy_bookings, error_model='numpy', cache=True)
 greedy_decision = numba.njit(greedy_decision, error_model='numpy', cache=True)
 period_cost = numba.njit(period_cost, error_model='numpy', cache=True)
 combine = numba.njit(combine, fastmath=True, error_model='numpy', cache=True)

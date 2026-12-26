@@ -19,7 +19,7 @@ class CoupledRolloutSolver:
         self.rng = None
         self.iteration = 0
         self.log, self.iteration_coefficients = [], []
-        self.policy, self.policy_coefficients, self.paths = None, None, None
+        self.policy, self.policy_coefficients, self.policy_rows, self.paths = None, None, None, None
         self.kept, self.added = None, 0
 
     def get_state(self, finished):
@@ -36,7 +36,7 @@ class CoupledRolloutSolver:
         self.kept, self.added = state['kept'], state['added']
         self.policy_coefficients = state['policy_coefficients']
         load_network_coefficients(self.value_network, self.policy_coefficients)
-        self.policy = self.agent.compiled_policy()
+        self.policy, self.policy_rows = self.agent.compiled_policy(), self.agent.coefficients()
         load_network_coefficients(self.value_network, state['new_coefficients'])
 
     def follow_policies(self, scenarios):
@@ -60,6 +60,7 @@ class CoupledRolloutSolver:
         if changes[1][0] <= 0:
             self.policy, self.paths = newest, paths
             self.policy_coefficients = network_coefficients(self.value_network)
+            self.policy_rows = self.agent.coefficients()
         self.iteration_coefficients.append(self.policy_coefficients)
         return paths, other_ends, changes
 
@@ -117,10 +118,12 @@ class CoupledRolloutSolver:
     def solve(self, draw_scenarios, sampling_interval, max_iterations=100, least_decrease=0.0, epochs=16,
               batch_size=128, learning_rate=5e-4, checkpoint=None, state=None):
         """draw_scenarios(iteration) returns the scenarios of an iteration. The first initial states standardize the
-        inputs of the first V_theta, and the states of the first paths those of the later ones. A fit makes `epochs`
-        epochs with batch_size pairs per gradient step. The training stops at line 3 if the interval of the cost change
-        that V_theta predicts lies above -least_decrease, or in iteration max_iterations. checkpoint saves the state
-        after every iteration, from which a training continues as if it had never stopped."""
+        inputs of the first V_theta, and the states of the first paths those of the later ones. A fit starts from the
+        coefficients of the policy that line 3 kept and makes `epochs` epochs with batch_size pairs per gradient step.
+        The training stops at line 3 if the interval of the cost change that V_theta predicts lies above
+        -least_decrease, if the old policy is kept and the interval of the measured change lies below least_decrease,
+        or in iteration max_iterations. checkpoint saves the state after every iteration, from which a training
+        continues as if it had never stopped."""
         if sampling_interval < 1:
             raise ValueError(f"sampling_interval must be at least 1, got {sampling_interval}.")
         if state is not None:
@@ -134,12 +137,14 @@ class CoupledRolloutSolver:
             if self.iteration == 1:
                 self.value_network.standardize(self.agent.tensors(scenarios[0]))
             paths, other_ends, (predicted, measured) = self.follow_policies(scenarios)
-            finished = predicted[0] - predicted[1] >= -least_decrease or self.iteration == max_iterations
+            finished = (self.iteration == max_iterations or predicted[0] - predicted[1] >= -least_decrease
+                        or 0 < measured[0] <= least_decrease - measured[1])
             if not finished:
                 pairs, periods = self.other_actions(scenarios, paths, other_ends, sampling_interval)
                 branches = self.coupled_rollouts(pairs, periods, scenarios)
                 if self.iteration == 1:
                     self.value_network.standardize(self.agent.tensors(paths[0]))
+                self.agent.load(self.policy_rows)
                 self.fit_value_function(*branches, epochs, batch_size, learning_rate)
                 self.keep(pairs)
             seconds = time.time() - start

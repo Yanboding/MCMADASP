@@ -197,6 +197,18 @@ def test_every_pair_is_kept_with_the_same_probability(env):
     np.testing.assert_allclose(counts / counts.sum(), numbers / 200, atol=4 * (0.21 / counts.sum()) ** 0.5)
 
 
+def test_a_fit_starts_from_the_coefficients_of_the_kept_policy(env):
+    solver, scenarios = second_iteration(env)
+    kept, newest = solver.policy_coefficients, network_coefficients(solver.value_network)
+    newest['scale'] /= 2
+    state = {'policy_coefficients': kept, 'new_coefficients': newest, 'iteration_coefficients': [kept],
+             'iteration': 1, 'log': [], 'kept': None, 'added': 0}
+    result = CoupledRolloutSolver(make_agent(env)).solve(lambda iteration: scenarios, 4, max_iterations=3,
+                                                         least_decrease=-1e12, epochs=0, state=state)
+    assert same_coefficients(result['iteration_coefficients'][1], kept)
+    assert same_coefficients(result['new_coefficients'], {**kept, 'mean': newest['mean'], 'scale': newest['scale']})
+
+
 def record_calls(monkeypatch, name):
     """The arguments of every call of the method and what it returns."""
     method, calls = getattr(CoupledRolloutSolver, name), []
@@ -262,6 +274,19 @@ def test_the_training_stops_only_if_the_interval_of_the_predicted_change_is_high
     mean, half_width = new_agent(env).train(**settings(env, max_iterations=2))['log'][1]['predicted_change']
     result = new_agent(env).train(**settings(env, max_iterations=3, least_decrease=half_width - mean + above))
     assert half_width > 0.1 and result['iteration'] == iterations and result['finished']
+
+
+@pytest.mark.parametrize('measured, iterations', [((2.0, 2.5), 2), ((3.0, 2.5), 3), ((-2.0, 2.5), 3)])
+def test_the_training_stops_if_the_old_policy_is_kept_and_hardly_cheaper(env, monkeypatch, measured, iterations):
+    method = CoupledRolloutSolver.follow_policies
+
+    def follow_policies(self, scenarios):
+        paths, other_ends, changes = method(self, scenarios)
+        return paths, other_ends, changes if self.iteration == 1 else ((-100.0, 1.0), measured)
+
+    monkeypatch.setattr(CoupledRolloutSolver, 'follow_policies', follow_policies)
+    result = new_agent(env).train(**settings(env, max_iterations=3, least_decrease=5.0))
+    assert result['iteration'] == iterations and result['finished']
 
 
 def test_training_lowers_the_policy_cost(env):
