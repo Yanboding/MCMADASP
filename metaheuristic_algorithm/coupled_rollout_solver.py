@@ -117,9 +117,10 @@ class CoupledRolloutSolver:
         """draw_scenarios(iteration) returns the scenarios of an iteration. The first initial states standardize the
         inputs of the first V_theta, and the states of the first paths those of the later ones. A fit starts from the
         coefficients of the policy that line 3 kept and makes `epochs` epochs with batch_size pairs per gradient step.
-        The training stops at line 3 if the interval of the cost change that V_theta predicts lies above
-        -least_decrease and that of the measured change within least_decrease of the predicted one, if the old policy is
-        kept and the interval of the measured change lies below least_decrease, or in iteration max_iterations.
+        The training stops at line 3 if the newest policy of the iteration before was kept, the interval of the cost
+        change that V_theta predicts lies above -least_decrease, and that of the measured change within least_decrease
+        of the predicted one, if the old policy is kept and the interval of the measured change lies below
+        least_decrease, or in iteration max_iterations.
         checkpoint saves the state after every iteration, from which a training continues as if it had never stopped."""
         if sampling_interval < 1:
             raise ValueError(f"sampling_interval must be at least 1, got {sampling_interval}.")
@@ -136,7 +137,8 @@ class CoupledRolloutSolver:
             paths, other_ends, (predicted, measured) = self.follow_policies(scenarios)
             margin = least_decrease - measured[1]
             finished = (self.iteration == max_iterations or 0 < measured[0] <= margin
-                        or predicted[0] - predicted[1] >= -least_decrease and abs(measured[0] - predicted[0]) <= margin)
+                        or predicted[0] - predicted[1] >= -least_decrease and abs(measured[0] - predicted[0]) <= margin
+                        and self.log[-1]['measured_change'][0] <= 0)
             if not finished:
                 pairs, periods = self.other_actions(scenarios, paths, other_ends, sampling_interval)
                 branches = self.coupled_rollouts(pairs, periods, scenarios)

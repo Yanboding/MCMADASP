@@ -282,6 +282,21 @@ def test_the_training_stops_if_the_policies_cost_the_same(env, monkeypatch, pred
     assert result['iteration'] == iterations and result['finished']
 
 
+@pytest.mark.parametrize('measured, iterations', [(-1.0, 3), (0.0, 3), (10.0, 4)])
+def test_a_small_prediction_stops_the_training_only_after_a_newest_policy_that_was_kept(
+        env, monkeypatch, measured, iterations):
+    method = CoupledRolloutSolver.follow_policies
+    changes = {2: ((-100.0, 1.0), (measured, 1.0)), 3: ((-3.0, 1.5), (-5.0, 2.5))}
+
+    def follow_policies(self, scenarios):
+        paths, other_ends, own = method(self, scenarios)
+        return paths, other_ends, changes.get(self.iteration, own)
+
+    monkeypatch.setattr(CoupledRolloutSolver, 'follow_policies', follow_policies)
+    result = new_agent(env).train(**settings(env, max_iterations=4, least_decrease=5.0))
+    assert result['iteration'] == iterations and result['finished']
+
+
 def test_training_lowers_the_policy_cost(env):
     result = new_agent(env).train(**settings(
         env, sample_path_number=64, sample_path_proposal=proposal(env.discount_factor), sampling_interval=4,
