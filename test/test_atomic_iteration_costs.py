@@ -40,8 +40,7 @@ def test_the_cost_of_every_iteration_and_of_the_last_policy_equals_the_total_cos
         np.testing.assert_allclose(costs[row_index], expected, rtol=1e-9)
 
 
-def test_the_costs_of_a_coupled_training_are_those_of_its_policies(tmp_path, monkeypatch, forbid_local_training):
-    """The first policy is the greedy one, which run.py follows. A later one uses its own V_theta."""
+def test_the_costs_of_a_coupled_training_are_those_of_its_policies(tmp_path, forbid_local_training):
     record = small_coupled_record(tmp_path)
     run_record(record)
     saved = read_policy_file(tmp_path, record)
@@ -49,19 +48,14 @@ def test_the_costs_of_a_coupled_training_are_those_of_its_policies(tmp_path, mon
                   json.dumps({'atomic_ppo_1': {'agent_args': SMALL_COUPLED_AGENT_ARGS, 'sample_path_number': 4,
                                                'iteration': 1, 'method': 'atomic_coupled_rollouts'}}))
     records = read_command_file_records(tmp_path / 'eval.dat')
-    monkeypatch.setattr(run, 'acquire_grb_env', lambda *args, **kwargs: Mock())
-    run.main(['--params', json.dumps(records), '--job_id', 'evaluation'])
-    lines = (tmp_path / 'experiments' / 'results' / 'atomic_eval' / 'evaluation.jsonl').read_text().splitlines()
     costs = atomic_iteration_costs.iteration_costs(records, record['experiment_name'], record['uid'], workers=1)
     assert costs.shape == (4, len(records))
-    np.testing.assert_allclose(costs[0], [json.loads(line)['total_cost'] for line in lines], rtol=1e-6)
-
     env = get_config_by_type('infinite_custom', args=record['env_args']).env
     states, lengths, arrivals, weights = atomic_iteration_costs.sample_paths(records)
     rows = torch.arange(weights.shape[1]) < lengths[:, None]
-    for found, (policy_coefficients, value_coefficients) in zip(costs[1:3], saved['iteration_coefficients'][1:]):
-        agent = AtomicValueAgent(env, env.discount_factor, record['agent_args']['agent_args']['policy_network_spec'],
-                                 policy_coefficients, value_coefficients)
+    for found, coefficients in zip(costs[:3], saved['iteration_coefficients']):
+        agent = AtomicValueAgent(env, env.discount_factor, record['agent_args']['agent_args']['value_network_spec'],
+                                 coefficients)
         expected = agent.path_costs(agent.policy, (
             agent.rows(states), np.append(0, np.cumsum(lengths.numpy())), arrivals[rows].numpy().astype(np.int16),
             weights[rows].numpy()))

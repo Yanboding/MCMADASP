@@ -48,22 +48,15 @@ DEFAULT_ATOMIC_COUPLED_ROLLOUTS_AGENT_ARGS = {
     'agent_args': {
         # None is replaced by the geometric proposal with the discount factor of the environment.
         'sample_path_length_proposal': None,
-        'policy_network_spec': {'hidden_sizes': [512], 'activation': 'relu'},
-        # The three numbers that set the work of an iteration have no starting value, so --agent-args must give them.
-        # Every sampling_interval-th atomic state of the new policy is a new state. Two branches start from every
-        # branch_interval-th of the new and the kept states, and the policy update compares the greedy atomic action
-        # with compared_number others in each of these states.
+        'value_network_spec': {'hidden_sizes': [512], 'activation': 'relu'},
+        # A branch starts from every sampling_interval-th period of the sample paths. This number sets the work of an
+        # iteration and has no starting value, so --agent-args must give it.
         'sampling_interval': None,
-        'branch_interval': None,
-        'compared_number': None,
         'max_iterations': 100,
         'least_decrease': 0.0,
-        'value_epochs': 16,
-        'policy_epochs': 10,
-        'batch_size': 512,
-        'value_batch_size': 128,
-        'value_learning_rate': 0.0005,
-        'policy_learning_rate': 0.003,
+        'epochs': 16,
+        'batch_size': 128,
+        'learning_rate': 0.0005,
         'seed': 0,
     },
 }

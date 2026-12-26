@@ -550,14 +550,14 @@ def atomic_policy_training_agent_args(env_args, overrides=None, method='atomic_p
     if ((overrides or {}).get('value_network_spec') or {}).get('structure') == 'affine':
         inner['value_network_spec'] = {}
     _deep_merge(inner, copy.deepcopy(overrides or {}))
-    check_policy_network_spec(inner['policy_network_spec'])
-    if 'value_network_spec' in inner:
-        check_value_network_spec(inner['value_network_spec'])
+    if 'policy_network_spec' in inner:
+        check_policy_network_spec(inner['policy_network_spec'])
+    check_value_network_spec(inner['value_network_spec'])
     if method == 'atomic_coupled_rollouts':
-        for name in ('sampling_interval', 'branch_interval', 'compared_number'):
-            if not (isinstance(inner[name], int) and inner[name] >= 1):
-                raise ValueError(f"atomic_coupled_rollouts needs a positive integer {name} in --agent-args, got "
-                                 f"{inner[name]}.")
+        interval = inner['sampling_interval']
+        if not (isinstance(interval, int) and interval >= 1):
+            raise ValueError(f"atomic_coupled_rollouts needs a positive integer sampling_interval in --agent-args, "
+                             f"got {interval}.")
     if inner['sample_path_length_proposal'] is None:
         inner['sample_path_length_proposal'] = {
             'type': 'geometric', 'discount_factor_proposal': env_args['discount_factor']}

@@ -2,8 +2,8 @@ import numba
 import numpy as np
 import torch
 
-from decision_maker.atomic_action_agent import _POLICY_NETWORK_STREAM, _VALUE_NETWORK_STREAM, AtomicActionAgent
-from decision_maker.greedy_simulation import (Network, best_decision, compiled_network, next_value, problem_arrays,
+from decision_maker.atomic_action_agent import _VALUE_NETWORK_STREAM, AtomicActionAgent
+from decision_maker.greedy_simulation import (best_decision, compiled_network, next_value, problem_arrays,
                                               simulated_paths)
 from decision_maker.network import state_feature_size
 from decision_maker.network.standardized_mlp import StandardizedMLP
@@ -16,31 +16,26 @@ _ARRIVAL_STREAM = 11
 
 
 class AtomicValueAgent(AtomicActionAgent):
-    """The policy of the last line of Algorithm 1: the greedy policy of equation (1) or, with value_coefficients, the
-    best decision that starts with any feasible atomic action and goes on with the greedy ones, after the changes of one
-    or two patients at a time that V_theta calls for."""
+    """The policy of V_theta, which the training follows. solve returns the best decision that starts with any feasible
+    booking and goes on with this policy."""
 
-    def __init__(self, env, discount_factor, policy_network_spec, policy_coefficients=None, value_coefficients=None,
-                 seed=0, arrival_sample_number=4096):
-        if len(policy_network_spec.get('hidden_sizes', [])) != 1 or policy_network_spec.get('activation') != 'relu':
-            raise ValueError(f"The policy network of AtomicValueAgent needs one hidden layer and the activation relu, "
-                             f"got {policy_network_spec}.")
-        super().__init__(env, discount_factor, policy_network_spec, seed=seed)
+    def __init__(self, env, discount_factor, value_network_spec, value_coefficients=None, seed=0,
+                 arrival_sample_number=4096):
+        if len(value_network_spec.get('hidden_sizes', [])) != 1 or value_network_spec.get('activation') != 'relu':
+            raise ValueError(f"The value network of AtomicValueAgent needs one hidden layer and the activation relu, "
+                             f"got {value_network_spec}.")
+        super().__init__(env, discount_factor, None, seed=seed)
 
-        def network(output_size, stream):
-            return StandardizedMLP(state_feature_size(env), output_size, policy_network_spec,
-                                   env.overtime_cost_coeffs[0], np.random.default_rng([self.seed, 0, stream]))
-
-        self.policy_network, self.value_network = network(2, _POLICY_NETWORK_STREAM), network(1, _VALUE_NETWORK_STREAM)
+        self.value_network = StandardizedMLP(
+            state_feature_size(env), 1, value_network_spec, env.overtime_cost_coeffs[0],
+            np.random.default_rng([self.seed, 0, _VALUE_NETWORK_STREAM]))
         self.problem = problem_arrays(env, discount_factor)
-        self.action_inputs = np.pad(self.booking_state_changes_numpy, ((0, 1), (0, 0))).astype(np.float32)
+        self.booking_inputs = self.booking_state_changes_numpy.astype(np.float32)
         self.sampled_arrivals = self.arrival_vectors(np.random.default_rng([self.seed, 0, _ARRIVAL_STREAM]),
                                                      arrival_sample_number)
-        if policy_coefficients is not None:
-            load_network_coefficients(self.policy_network, policy_coefficients)
         if value_coefficients is not None:
             load_network_coefficients(self.value_network, value_coefficients)
-        self.policy = self.compiled_policy(value_coefficients is not None)
+        self.policy = self.compiled_policy()
 
     def arrival_vectors(self, rng, number):
         return self.env.arrival_generator.rvs(number, rng).astype(np.float32)
@@ -58,35 +53,32 @@ class AtomicValueAgent(AtomicActionAgent):
         overtime = torch.clamp(booked - self.env.regular_capacity, min=0.0)
         return torch.cat([booked - overtime, overtime, waiting], dim=-1)
 
-    def coefficients(self, network):
-        """A copy of the coefficients of a network: the bias of the hidden units, their weights for every input and
-        their weights in every output, one after the other in the rows, and the constants of the outputs."""
-        rows = torch.cat([network[0].bias[None], network[0].weight.T, network[2].weight])
-        return rows.detach().numpy(), network[2].bias.detach().numpy().copy()
+    def coefficients(self):
+        """A copy of the coefficients of V_theta: the bias of the hidden units, their weights for every input and their
+        weights in the output, one after the other in the rows."""
+        network = self.value_network
+        return torch.cat([network[0].bias[None], network[0].weight.T, network[2].weight]).detach().numpy()
 
-    def load(self, network, rows, constants):
-        """Puts such coefficients into the network."""
+    def load(self, rows):
+        """Puts such coefficients into V_theta."""
         with torch.no_grad():
-            for parameter, values in zip(network.parameters(), (
-                    rows[1:-len(constants)].T, rows[0], rows[-len(constants):], constants)):
+            for parameter, values in zip(self.value_network.parameters(), (rows[1:-1].T, rows[0], rows[-1:])):
                 parameter.copy_(torch.from_numpy(values))
 
-    def compiled(self, network, coefficients=None):
-        """The Network of the network, or of other coefficients of it. Only the policy network needs actions."""
-        rows, constants = coefficients or self.coefficients(network)
-        action_inputs = self.action_inputs if network is self.policy_network else self.action_inputs[:0]
-        return compiled_network(rows, constants, *self.standardization(network), action_inputs,
+    def compiled(self, rows=None):
+        """The Network of V_theta, or of other coefficients of it, without its actions."""
+        return compiled_network(self.coefficients() if rows is None else rows, *self.standardization(),
                                 self.env.planning_horizon)
 
-    def standardization(self, network):
+    def standardization(self):
+        network = self.value_network
         return network.mean.numpy(), network.scale.numpy(), np.float32(network.unit_cost)
 
-    def compiled_policy(self, with_value):
-        """The policy of the two networks for the compiled simulation. Without a value, it is the greedy policy."""
-        value_network = self.compiled(self.value_network)
-        if not with_value:
-            value_network = Network(*(part[..., :0] for part in value_network))
-        return self.compiled(self.policy_network), next_value(value_network, self.sampled_arrivals, self.problem)
+    def compiled_policy(self):
+        """The policy of V_theta for the compiled simulation."""
+        network = self.compiled()
+        return (network._replace(actions=self.booking_inputs @ network.weights),
+                next_value(network, self.sampled_arrivals, self.problem))
 
     def feasible_bookings(self, rows):
         return self._feasible(self.tensors(rows)).numpy()[:, :self.end_of_period_action]
@@ -121,7 +113,7 @@ class AtomicValueAgent(AtomicActionAgent):
         return _with_update_threads(lambda: solver.solve(draw_scenarios, **settings), update_threads)
 
     def solve(self, state, t):
-        row = self.rows(torch.from_numpy(np.concatenate(state).astype(float))[None])[0]
+        row = self.rows(torch.from_numpy(np.concatenate(state).astype(float))[None])[0].astype(np.float32)
         cost, decision = best_decision(row, *self.policy, self.problem)
         advance_scheduling_decision = decision[:-1].astype(int)
         return (cost, (advance_scheduling_decision, self.regular_first_overtime(state, advance_scheduling_decision)),

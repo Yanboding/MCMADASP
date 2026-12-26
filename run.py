@@ -226,15 +226,11 @@ def build_atomic_policy_agent(env, training_experiment_name, training_uid, itera
         import numba
         from decision_maker.atomic_value_agent import AtomicValueAgent
         numba.set_num_threads(1)
-        value_coefficients = saved['value_coefficients']
-        if iteration is not None:
-            policy_coefficients, value_coefficients = policy_coefficients
         return AtomicValueAgent(
             env,
             discount_factor=env.discount_factor,
-            policy_network_spec=training_agent_args['policy_network_spec'],
-            policy_coefficients=policy_coefficients,
-            value_coefficients=value_coefficients,
+            value_network_spec=training_agent_args['value_network_spec'],
+            value_coefficients=policy_coefficients,
             seed=training_agent_args['seed'],
         )
     return AtomicActionAgent(
@@ -1179,8 +1175,10 @@ def train_atomic_policy_for_env(
     import torch
     if agent_args['agent_name'] == 'atomic_coupled_rollouts':
         from decision_maker.atomic_value_agent import AtomicValueAgent as agent_class
+        network_spec = 'value_network_spec'
     elif agent_args['agent_name'] == 'atomic_ppo':
         from decision_maker.atomic_action_agent import AtomicActionAgent as agent_class
+        network_spec = 'policy_network_spec'
     else:
         raise ValueError(
             f"agent_name must be atomic_ppo or atomic_coupled_rollouts, got {agent_args['agent_name']!r}")
@@ -1215,12 +1213,7 @@ def train_atomic_policy_for_env(
     if 'penalty' in inner:
         # The record's key of the flag is_cv_included is penalty.
         inner['is_cv_included'] = inner.pop('penalty')
-    agent = agent_class(
-        env,
-        discount_factor=env.discount_factor,
-        policy_network_spec=inner.pop('policy_network_spec'),
-        seed=inner.pop('seed', 0),
-    )
+    agent = agent_class(env, env.discount_factor, inner.pop(network_spec), seed=inner.pop('seed', 0))
 
     def checkpoint(state):
         atomic_pickle_dump(output_file, {'uid': uid, 'record': record, **state})

@@ -55,16 +55,12 @@ def worker_pool(workers):
 
 def policy_costs(agent, coefficients, paths, pool):
     """The policy cost of the policy with the coefficients on every path. For a training with coupled rollouts, these
-    are the coefficients of the policy network and of the value network (None for the greedy policy), and the policy is
-    the one that the training followed."""
+    are the coefficients of the value network, and the policy is the one that the training followed."""
     states, lengths, arrivals, weights = paths
     if pool is None:
-        with_value = coefficients[1] is not None
-        load_network_coefficients(agent.policy_network, coefficients[0])
-        if with_value:
-            load_network_coefficients(agent.value_network, coefficients[1])
+        load_network_coefficients(agent.value_network, coefficients)
         periods, borders = torch.arange(weights.shape[1]) < lengths[:, None], np.append(0, np.cumsum(lengths.numpy()))
-        return agent.path_costs(agent.compiled_policy(with_value), (
+        return agent.path_costs(agent.compiled_policy(), (
             agent.rows(states), borders, arrivals[periods].numpy().astype(np.int16), weights[periods].numpy()))
     chunks = torch.arange(len(states)).split(CHUNK_PATHS)
     return torch.cat(pool.map(_path_costs, [(coefficients, chunk) for chunk in chunks], chunksize=1)).numpy()
@@ -80,7 +76,7 @@ def iteration_costs(records, training_experiment_name, training_uid, workers):
     if saved['record']['agent_args']['agent_name'] == 'atomic_coupled_rollouts':
         import numba
         numba.set_num_threads(min(workers, numba.config.NUMBA_NUM_THREADS))
-        pool, best = None, (best, saved['value_coefficients'])
+        pool = None
     else:
         _SHARED.update(agent=agent, paths=paths)
         pool = worker_pool(workers)

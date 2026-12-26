@@ -1,22 +1,21 @@
 """The atomic MDP under the policy of Algorithm 1, compiled with numba. A state is a row: the slots booked by day, where
 those above the regular capacity are overtime, and the waiting patients by type. The atomic action
-day * number of types + i books a patient of type i from this day on, the largest one ends the period, and POLICY
-stands for the one of the policy. The policy takes the greedy atomic actions of equation (1) until the period ends.
-With a V_theta, it then changes the days of one or of two patients at a time, as long as this lowers the cost of the
-period plus the mean of V_theta after it. A decision is an array: decision[n, i] patients of type i are booked on day n
-and, in its last row, wait."""
+day * number of types + i books a patient of type i from this day on, and the largest one ends the period. The policy
+books one patient after the other, each time with the lowest atomic cost plus V_theta after it, until nobody can be
+booked. It ends the period after the booking for which its cost plus the mean of V_theta after it is the lowest, and
+then changes the days of one or of two patients at a time, as long as this lowers the sum. A decision is an array:
+decision[n, i] patients of type i are booked on day n and, in its last row, wait."""
 from collections import namedtuple
 
 import numba
 import numpy as np
 
-POLICY = -1
 # A change of a decision has to lower the cost by more than the rounding errors of single precision.
 _TOLERANCE = 0.01
 
-# One hidden layer of ReLU units. Their inputs are bias + inputs(state) @ weights, and output k is their positive parts
-# @ outputs[k] + constants[k]. actions: the change of the units' inputs by every atomic action without overtime.
-Network = namedtuple('Network', 'bias weights actions outputs constants')
+# V_theta up to a constant: the positive parts of bias + inputs(state) @ weights, the inputs of its units, @ output.
+# actions: the change of these inputs by every booking without overtime.
+Network = namedtuple('Network', 'bias weights actions output')
 # The mean of V_theta after the arrivals, without its constant, at the state at the end of a period. bias, weights and
 # actions are those of a Network for this state. A unit with the input h adds levels[k, j] + (x - j) * rises[k, j] to
 # the mean, where x = (h - lowest[k]) * rates[k], and j is its integer part, but at least 0 and at most the last one.
@@ -60,7 +59,7 @@ def next_value(network, arrival_vectors, problem, cells=64):
     width = np.maximum((high - low) / cells, 1e-6 * (1 + np.abs(low)))
     means = np.array([np.maximum(low + j * width + changes, 0).mean(axis=0) for j in range(cells + 1)])
     levels, rises = np.vstack([means[:1], means]), np.vstack([0 * width, np.diff(means, axis=0), width])
-    scale = problem.discount_factor * network.outputs[0]
+    scale = problem.discount_factor * network.output
     return NextValue(*(np.ascontiguousarray(part, np.float32) for part in (
         network.bias, weights, actions, low - width, 1 / width, (scale * levels).T, (scale * rises).T)))
 
@@ -80,14 +79,19 @@ def dot(x, y):
 def inputs(state, problem):
     """The slots and the overtime slots by day and the waiting patients by type."""
     horizon = len(problem.overtime_costs)
-    slots = state[:horizon].astype(np.float32)
-    return np.concatenate((slots, np.maximum(slots - problem.regular_capacity, np.float32(0)),
-                           state[horizon:].astype(np.float32)))
+    factors = np.empty(horizon + len(state), np.float32)
+    for d in range(horizon):
+        factors[d] = state[d]
+        factors[horizon + d] = max(factors[d] - problem.regular_capacity, np.float32(0))
+    factors[2 * horizon:] = state[horizon:]
+    return factors
 
 
 def add_inputs(units, factors, weights):
-    for e in np.flatnonzero(factors):
-        add(units, factors[e], weights[e])
+    for e in range(len(factors)):
+        if factors[e] != 0:
+            for k in range(len(units)):
+                units[k] += factors[e] * weights[e, k]
 
 
 def units_at(state, network, problem):
@@ -146,50 +150,70 @@ def most_slots(slots, day, i, treatments):
     return most
 
 
-def greedy_action(slots, waiting, units, network, problem):
-    """Equation (1): the feasible atomic action with the lowest atomic cost plus value after it."""
+def booking_values(state, units, network, problem):
+    """The atomic cost of every booking plus V_theta after it, infinity where a booking is infeasible."""
     window, num_types = problem.waiting_costs.shape
-    end, change = window * num_types, np.empty_like(units)
-    action, lowest = end, np.float32(np.inf)
-    for day in range(window):
-        for i in range(num_types):
-            if waiting[i] == 0:
-                continue
-            most, row = most_slots(slots, day, i, problem.treatments), day * num_types + i
-            if most > problem.capacity:
-                continue
-            if most > problem.regular_capacity:
+    slots, change = state[:len(problem.overtime_costs)], np.empty_like(units)
+    values = np.full(window * num_types, np.inf, np.float32)
+    for i in np.flatnonzero(state[len(slots):]):
+        for day in range(window):
+            most, action = most_slots(slots, day, i, problem.treatments), day * num_types + i
+            if most <= problem.regular_capacity:
+                values[action] = value_after(units, network.actions[action], network.output)
+                values[action] += problem.waiting_costs[day, i]
+            elif most <= problem.capacity:
                 change[:] = 0
-                value = add_booking(change, slots, day, i, network, problem)
-                value += value_after(units, change, network.outputs[0])
-            else:
-                value = problem.waiting_costs[day, i] + value_after(units, network.actions[row], network.outputs[0])
-            if value < lowest:
-                action, lowest = row, value
-    end_value = network.constants[1] + value_after(units, network.actions[end], network.outputs[1])
-    end_value += dot(waiting, problem.postponing_costs)
-    return action if lowest + network.constants[0] <= end_value else end
+                values[action] = add_booking(change, slots, day, i, network, problem)
+                values[action] += value_after(units, change, network.output)
+    return values
 
 
-def greedy_decision(state, action, network, problem, most=np.inf):
-    """Takes the atomic action and then the greedy ones until the period ends or `most` bookings are made. Returns the
-    decision, and the state becomes the one after it."""
-    horizon, sessions = len(problem.overtime_costs), problem.treatments.shape[1]
-    slots, waiting, units = state[:horizon], state[horizon:], units_at(state, network, problem)
-    decision, bookings = np.zeros(problem.patient_costs.shape, np.float32), 0
-    while bookings < most:
-        if action == POLICY:
-            action = greedy_action(slots, waiting, units, network, problem)
-        if action == problem.waiting_costs.size:
+def take(state, action, problem):
+    """Takes an atomic action and returns its cost. The end of the period leaves the state as it is."""
+    horizon = len(problem.overtime_costs)
+    if action == problem.waiting_costs.size:
+        return dot(state[horizon:], problem.postponing_costs)
+    day, i = divmod(action, len(problem.treatments))
+    added = problem.patient_slots[day, i]
+    cost = problem.waiting_costs[day, i] + overtime_cost(state[:horizon], added, problem.overtime_costs, problem)
+    state[:horizon] += added
+    state[horizon + i] -= 1
+    return cost
+
+
+def greedy_bookings(state, network, problem):
+    """Books one patient after the other, always with the lowest of the booking_values, until nobody can be booked."""
+    bookings, units = [], units_at(state, network, problem)
+    while True:
+        values = booking_values(state, units, network, problem)
+        action = values.argmin()
+        if values[action] == np.inf:
             break
-        day, i = divmod(action, len(waiting))
-        add_booking(units, slots, day, i, network, problem)
-        slots[day:day + sessions] += problem.treatments[i]
-        waiting[i] -= 1
-        decision[day, i] += 1
-        bookings += 1
-        action = POLICY
-    decision[-1] = waiting
+        day, i = divmod(action, len(problem.treatments))
+        add_booking(units, state, day, i, network, problem)
+        take(state, action, problem)
+        bookings.append(action)
+    return np.array(bookings)
+
+
+def greedy_decision(state, network, value, problem):
+    """The greedy bookings up to the one after which the cost of the period plus the mean of V_theta after it is the
+    lowest. The state becomes the one after them."""
+    bookings, end = greedy_bookings(state.copy(), network, problem), problem.waiting_costs.size
+    after, units, cost = state.copy(), units_at(state, value, problem), 0.0
+    decision = np.zeros_like(problem.patient_costs)
+    lowest, number = take(after, end, problem) + mean_after(units, value), 0
+    for k in range(len(bookings)):
+        day, i = divmod(bookings[k], len(problem.treatments))
+        cost += add_booking(units, after, day, i, value, problem)
+        take(after, bookings[k], problem)
+        total = cost + take(after, end, problem) + mean_after(units, value)
+        if total < lowest:
+            lowest, number = total, k + 1
+    for action in bookings[:number]:
+        take(state, action, problem)
+        decision.ravel()[action] += 1
+    decision[-1] = state[len(problem.overtime_costs):]
     return decision
 
 
@@ -208,113 +232,129 @@ def period_cost(before, slots, decision, problem):
             + float(np.sum(decision * problem.patient_costs)))
 
 
-def carry_out(slots, units, added, change, cost, value, problem):
-    """Adds the slots and the change of the units, which contains no overtime yet, if they are feasible and lower the
-    cost of the period plus the mean of V_theta after it. cost: the change of the cost without overtime."""
-    horizon, new_units = len(slots), units + change
-    for d in np.flatnonzero(added):
-        if slots[d] + added[d] > problem.capacity:
-            return False
-        overtime = (max(slots[d] + added[d] - problem.regular_capacity, np.float32(0))
-                    - max(slots[d] - problem.regular_capacity, np.float32(0)))
-        add(new_units, overtime, value.weights[horizon + d])
-    cost += overtime_cost(slots, added, problem.overtime_costs, problem)
-    if cost + mean_after(new_units, value) - mean_after(units, value) > -_TOLERANCE:
-        return False
-    slots += added
-    units[:] = new_units
-    return True
+def combine(added, first, factor, second, slots, prices, near, problem):
+    """added becomes the slots by day first + factor * second. Returns how much more the overtime costs at these prices
+    with them, the sum of their absolute values times near, and whether no day exceeds its capacity."""
+    cost, total, most = np.float32(0), np.float32(0), np.float32(0)
+    for d in range(len(slots)):
+        added[d] = first[d] + factor * second[d]
+        cost += prices[d] * (max(slots[d] + added[d] - problem.regular_capacity, np.float32(0))
+                             - max(slots[d] - problem.regular_capacity, np.float32(0)))
+        total += near[d] * abs(added[d])
+        most = max(most, slots[d] + added[d])
+    return cost, total, most <= problem.capacity
 
 
 def single_changes(slots, units, decision, value, problem):
-    """The changes of a decision that give one patient another day. The first one changes nothing. Returns the atomic
-    actions that every change takes back and takes (waiting comes after the last one of them), the slots that it adds by
-    day, its reduced cost without and with the overtime, a bound on how much less it can cost together with another
-    change than the two alone, whether it is feasible alone, and the prices. These are the derivatives of the cost of
-    the period plus the mean of V_theta."""
+    """The changes of a decision that give one patient another day, the one with the lowest reduced cost first, after a
+    change of nothing. Returns the atomic actions that every change takes back and takes (waiting comes after the last
+    one of them), the slots that it adds by day, its reduced cost without and with the overtime, a bound on how much
+    less it can cost together with another change than the two alone, whether it is feasible alone, and the prices of
+    the overtime slots. The prices are the derivatives of the cost of the period plus the mean of V_theta."""
     (choices, num_types), horizon, slopes = decision.shape, len(slots), mean_slopes(units, value)
-    prices = problem.overtime_costs.copy()
+    regular_prices, prices = np.empty_like(slots), np.empty_like(slots)
+    near, largest = np.zeros_like(slots), 2 * problem.treatments.max()
     for d in range(horizon):
-        prices[d] += dot(value.weights[horizon + d], slopes)
-    near = np.abs(prices) * (np.abs(slots - problem.regular_capacity) < 2 * problem.treatments.max())
+        regular_prices[d] = dot(value.weights[d], slopes)
+        prices[d] = problem.overtime_costs[d] + dot(value.weights[horizon + d], slopes)
+        if abs(slots[d] - problem.regular_capacity) < largest:
+            near[d] = abs(prices[d])
     size, c = 1 + (choices - 1) * np.count_nonzero(decision), 1
     old, new, added = np.zeros(size, np.int64), np.zeros(size, np.int64), np.zeros((size, horizon), np.float32)
     booking, reduced, saving = np.zeros(size, np.float32), np.zeros(size, np.float32), np.zeros(size, np.float32)
-    feasible = np.ones(size, np.bool_)
+    feasible, costs = np.ones(size, np.bool_), np.empty(choices, np.float32)
     for i in range(num_types):
-        if np.any(decision[:, i]):
-            costs = problem.patient_costs[:, i].copy()
+        days = np.flatnonzero(decision[:, i])
+        if len(days) > 0:
             for n in range(choices):
-                costs[n] += dot(value.actions[n * num_types + i], slopes)
-            for before in np.flatnonzero(decision[:, i]):
+                costs[n] = problem.patient_costs[n, i] + dot(problem.patient_slots[n, i], regular_prices)
+            costs[:-1] -= dot(value.weights[2 * horizon + i], slopes)
+            for before in days:
                 for day in range(choices - 1):
                     if day != before:
                         old[c], new[c] = before * num_types + i, day * num_types + i
-                        added[c] = problem.patient_slots[day, i] - problem.patient_slots[before, i]
                         booking[c] = costs[day] - costs[before]
-                        reduced[c] = booking[c] + overtime_cost(slots, added[c], prices, problem)
-                        saving[c] = dot(near, np.abs(added[c]))
-                        feasible[c] = np.all(slots + added[c] <= problem.capacity)
+                        cost, saving[c], feasible[c] = combine(
+                            added[c], problem.patient_slots[day, i], np.float32(-1), problem.patient_slots[before, i],
+                            slots, prices, near, problem)
+                        reduced[c] = booking[c] + cost
                         c += 1
-    return old[:c], new[:c], added[:c], booking[:c], reduced[:c], saving[:c], feasible[:c], prices
+    order = np.append(0, 1 + np.argsort(reduced[1:c]))
+    return (old[order], new[order], added[order], booking[order], reduced[order], saving[order], feasible[order],
+            prices)
+
+
+def double_changes(changes, slots, decision, problem):
+    """The two single changes of every pair of them with a negative reduced cost that is lower than those of the two
+    alone, or of which one is not feasible alone, the lowest one first."""
+    old, _, added, booking, reduced, saving, feasible, prices = changes
+    patients, both, found = decision.ravel(), np.empty_like(slots), [(np.float32(0), 0, 0)]
+    for first in range(1, len(reduced)):
+        for second in range(first, len(reduced)):
+            alone = reduced[first] + reduced[second]
+            if alone >= saving[first]:
+                break
+            if alone < saving[second] and (old[first] != old[second] or patients[old[first]] > 1):
+                cost, _, fit = combine(both, added[first], np.float32(1), added[second], slots, prices, prices, problem)
+                cost += booking[first] + booking[second]
+                if fit and cost < 0 and (cost < alone - _TOLERANCE or not (feasible[first] and feasible[second])):
+                    found.append((cost, first, second))
+    found.sort()
+    return [(first, second) for _, first, second in found if first > 0]
+
+
+def carry_out_first(pairs, changes, slots, units, decision, value, problem):
+    """Carries out the first one of the pairs of single changes that lowers the cost of the period plus the mean of
+    V_theta after it. Returns whether there is one."""
+    old, new, added = changes[:3]
+    patients, costs, mean = decision.ravel(), problem.patient_costs.ravel(), mean_after(units, value)
+    for first, second in pairs:
+        change, cost, both = np.zeros_like(units), np.float32(0), added[first] + added[second]
+        for c in (first, second):
+            if c > 0:
+                add(change, np.float32(1), value.actions[new[c]])
+                add(change, np.float32(-1), value.actions[old[c]])
+                cost += costs[new[c]] - costs[old[c]]
+        for d in range(len(slots)):
+            overtime = (max(slots[d] + both[d] - problem.regular_capacity, np.float32(0))
+                        - max(slots[d] - problem.regular_capacity, np.float32(0)))
+            if overtime != 0:
+                add(change, overtime, value.weights[len(slots) + d])
+                cost += overtime * problem.overtime_costs[d]
+        change += units
+        if cost + mean_after(change, value) - mean <= -_TOLERANCE:
+            slots += both
+            units[:] = change
+            for c in (first, second):
+                patients[old[c]] -= 1
+                patients[new[c]] += 1
+            return True
+    return False
 
 
 def improve(slots, units, decision, value, problem):
-    """Changes the days of one or of two patients at a time, as long as this lowers the cost of the period plus the mean
-    of V_theta after it. Nobody goes back to the waiting patients. Two patients are changed only if no single change
-    helps, and only if their reduced cost together is lower than those of the two changes alone or one of these is not
-    feasible."""
-    flat, costs, improved = decision.ravel(), problem.patient_costs.ravel(), True
+    """Gives one or two patients at a time another day, as long as this lowers the cost of the period plus the mean of
+    V_theta after it. Nobody goes back to the waiting patients. Two patients are changed only if no single change
+    helps."""
+    improved = True
     while improved:
-        old, new, added, booking, reduced, saving, feasible, prices = single_changes(slots, units, decision, value,
-                                                                                     problem)
-        order, improved = 1 + np.argsort(reduced[1:]), False
-        for pairs in range(2):
-            found = [(reduced[c], 0, c) for c in order if pairs == 0 and reduced[c] < 0]
-            for place in range(pairs * len(order)):
-                first = order[place]
-                for second in order[place:]:
-                    alone = reduced[first] + reduced[second]
-                    if alone >= saving[first]:
-                        break
-                    if alone < saving[second] and (old[first] != old[second] or flat[old[first]] > 1):
-                        together = booking[first] + booking[second] + overtime_cost(
-                            slots, added[first] + added[second], prices, problem)
-                        both_feasible = feasible[first] and feasible[second]
-                        if together < 0 and (together < alone - _TOLERANCE or not both_feasible):
-                            found.append((together, first, second))
-            found.sort()
-            for _, first, second in found:
-                change, cost = np.zeros_like(units), np.float32(0)
-                for c in (first, second):
-                    change += value.actions[new[c]] - value.actions[old[c]]
-                    cost += costs[new[c]] - costs[old[c]]
-                if carry_out(slots, units, added[first] + added[second], change, cost, value, problem):
-                    for c in (first, second):
-                        flat[old[c]] -= 1
-                        flat[new[c]] += 1
-                    improved = True
-                    break
-            if improved:
-                break
+        changes = single_changes(slots, units, decision, value, problem)
+        reduced, feasible = changes[4], changes[6]
+        singles = [(0, c) for c in range(1, len(reduced)) if reduced[c] < 0 and feasible[c]]
+        improved = (carry_out_first(singles, changes, slots, units, decision, value, problem)
+                    or carry_out_first(double_changes(changes, slots, decision, problem), changes, slots, units,
+                                       decision, value, problem))
 
 
-def finish_period(state, action, network, value, problem):
-    """Takes the atomic action and then those of the policy until the period ends. A given atomic action stays, like the
-    bookings that the state contains. Returns the cost, the number of greedy bookings and the decision, and the state
-    becomes the one after it."""
-    horizon, end = len(problem.overtime_costs), problem.waiting_costs.size
-    slots, before = state[:horizon], state[:horizon].copy()
-    decision = greedy_decision(state, action, network, problem)
-    bookings, given = int(decision[:-1].sum()), decision.ravel()[action:action + 1]
-    if len(value.bias) > 0 and action != end:
-        if action != POLICY:
-            given -= 1
-        improve(slots, units_at(state, value, problem), decision, value, problem)
-        if action != POLICY:
-            given += 1
-        state[horizon:] = decision[-1]
-    return period_cost(before, slots, decision, problem), bookings, decision
+def finish_period(state, network, value, problem):
+    """Follows the policy until the period ends. Returns the cost and the decision, and the state becomes the one after
+    it."""
+    horizon = len(problem.overtime_costs)
+    before = state[:horizon].copy()
+    decision = greedy_decision(state, network, value, problem)
+    improve(state[:horizon], units_at(state, value, problem), decision, value, problem)
+    state[horizon:] = decision[-1]
+    return period_cost(before, state[:horizon], decision, problem), decision
 
 
 def start_period(state, arrivals):
@@ -328,20 +368,19 @@ def start_period(state, arrivals):
 def simulated_paths(states, borders, arrivals, network, value, problem):
     """Follows the policy on the sample paths, in a random order that gives every thread about the same work: path r
     starts in states[r] and has the periods borders[r]:borders[r + 1], and arrivals[t] are the new patients after
-    period t. Returns the first and the last state, the number of greedy bookings and the cost of every period."""
+    period t. Returns the first and the last state and the cost of every period."""
     shape = len(arrivals), states.shape[1]
     first_states, last_states = np.empty(shape, np.int16), np.empty(shape, np.int16)
-    bookings, costs = np.empty(len(arrivals), np.int64), np.empty(len(arrivals))
-    order = np.random.permutation(len(states))
+    costs, order = np.empty(len(arrivals)), np.random.permutation(len(states))
     for q in numba.prange(len(states)):
         r = order[q]
         state = states[r].astype(np.float32)
         for t in range(borders[r], borders[r + 1]):
             first_states[t] = state
-            costs[t], bookings[t], _ = finish_period(state, POLICY, network, value, problem)
+            costs[t] = finish_period(state, network, value, problem)[0]
             last_states[t] = state
             start_period(state, arrivals[t])
-    return first_states, last_states, bookings, costs
+    return first_states, last_states, costs
 
 
 def simulated_periods(states, network, value, problem):
@@ -349,52 +388,61 @@ def simulated_periods(states, network, value, problem):
     last_states, costs = np.empty_like(states), np.empty(len(states))
     for n in numba.prange(len(states)):
         state = states[n].astype(np.float32)
-        costs[n] = finish_period(state, POLICY, network, value, problem)[0]
+        costs[n] = finish_period(state, network, value, problem)[0]
         last_states[n] = state
     return last_states, costs
 
 
-def states_after(states, steps, network, problem):
-    """The states after steps[n] greedy atomic actions from every state states[n]."""
-    result = states.astype(np.float32)
-    for n in numba.prange(len(states)):
-        greedy_decision(result[n], POLICY, network, problem, steps[n])
-    return result.astype(np.int16)
+def other_action(state, network, value, problem):
+    """An atomic action that does not belong to the decision of the policy at a state: the end of the period or a
+    booking. They are ranked, the end of the period first and the feasible bookings by their booking_values, and the
+    one of rank r is drawn with probability proportional to 1 / r."""
+    end = problem.waiting_costs.size
+    values = booking_values(state, units_at(state, network, problem), network, problem)
+    ranked = np.append(end, np.argsort(values)[:np.count_nonzero(values < np.inf)])
+    own = finish_period(state.copy(), network, value, problem)[1].ravel()[:end + 1] > 0
+    own[end] = not np.any(own[:end])
+    others = ranked[~own[ranked]]
+    return others[(np.arange(1, 1 + len(others)) * np.random.exponential(1, len(others))).argmin()]
 
 
-def simulated_branches(states, actions, borders, arrivals, likelihood_ratios, network, value, problem):
-    """From every state states[n], in the first period of its scenario borders[n]:borders[n + 1], follows the policy and
-    follows it again after the atomic action actions[n], until the two branches meet or the scenario ends. arrivals[t]
-    are the new patients after period t. Returns, for every later period, the number n (-1 after they have met), the two
-    states in which the branches begin the period and the two in which they end it, how much more the period costs after
-    actions[n], and how much more all periods from it on cost, and for every state how much more the whole branch
-    costs."""
-    shape = len(arrivals), 2, states.shape[1]
-    first_states, last_states = np.empty(shape, np.int16), np.empty(shape, np.int16)
-    number, differences, totals = np.full(len(arrivals), -1), np.zeros(len(arrivals)), np.zeros(len(arrivals))
-    G, order = np.zeros(len(states)), np.random.permutation(len(states))
-    for q in numba.prange(len(states)):
+def simulated_branches(periods, ends, seeds, paths, arrivals, network, value, problem):
+    """From the first state of every period periods[n] of the paths, follows the policy after an atomic action that does
+    not belong to its decision, until this branch meets the path or the path ends before the period ends[n]. paths are
+    the first and the last state and the cost of every period, and arrivals[t] the new patients after period t. The
+    pairs of states are those in which the branch and the path go on in the same period, and one in which the next
+    period begins with two different arrivals. Returns the pairs, the pairs of states in which the policy ends their
+    periods, and how much more the period of the first state costs."""
+    states, last_states, path_costs = paths
+    rows = np.append(0, np.cumsum(1 + ends - periods))
+    shape, end = (rows[-1], 2, states.shape[1]), problem.waiting_costs.size
+    pairs, last_pairs = np.empty(shape, np.int16), np.empty(shape, np.int16)
+    costs, used, order = np.empty(shape[0]), np.zeros(shape[0], np.bool_), np.random.permutation(len(periods))
+    for q in numba.prange(len(periods)):
         n = order[q]
-        branch, own = states[n].astype(np.float32), states[n].astype(np.float32)
-        last, total = borders[n], 0.0
-        G[n] = (finish_period(branch, actions[n], network, value, problem)[0]
-                - finish_period(own, POLICY, network, value, problem)[0])
-        for t in range(borders[n] + 1, borders[n + 1]):
-            start_period(branch, arrivals[t - 1])
-            start_period(own, arrivals[t - 1])
-            if np.all(branch == own):
-                break
-            number[t], last = n, t
-            first_states[t, 0], first_states[t, 1] = branch, own
-            differences[t] = (finish_period(branch, POLICY, network, value, problem)[0]
-                              - finish_period(own, POLICY, network, value, problem)[0])
-            last_states[t, 0], last_states[t, 1] = branch, own
-        for t in range(last, borders[n], -1):
-            total += differences[t]
-            totals[t] = total
-            total *= likelihood_ratios[t] / likelihood_ratios[t - 1]
-        G[n] += total
-    return number, first_states, last_states, differences, totals, G
+        np.random.seed(seeds[n])
+        t, row, period_costs = periods[n], rows[n], np.empty(2)
+        for k in range(2):
+            state = last_states[t].astype(np.float32)
+            start_period(state, arrivals[np.random.randint(len(arrivals))])
+            pairs[row, k] = state
+            period_costs[k] = finish_period(state, network, value, problem)[0]
+            last_pairs[row, k] = state
+        used[row], costs[row] = True, period_costs[0] - period_costs[1]
+        branch = states[t].astype(np.float32)
+        action = other_action(branch, network, value, problem)
+        take(branch, action, problem)
+        if action == end:
+            start_period(branch, arrivals[t])
+            t += 1
+        while t < ends[n] and np.any(branch != states[t]):
+            row += 1
+            used[row], pairs[row, 0], pairs[row, 1] = True, branch, states[t]
+            costs[row] = finish_period(branch, network, value, problem)[0] - path_costs[t]
+            last_pairs[row, 0], last_pairs[row, 1] = branch, last_states[t]
+            start_period(branch, arrivals[t])
+            t += 1
+    return pairs[used], last_pairs[used], costs[used]
 
 
 def one_period_errors(first_states, last_states, costs, network, value, problem):
@@ -403,263 +451,134 @@ def one_period_errors(first_states, last_states, costs, network, value, problem)
     errors = costs.copy()
     for n in numba.prange(len(errors)):
         units = units_at(first_states[n], network, problem)
-        errors[n] -= value_after(units, np.zeros_like(units), network.outputs[0])
+        errors[n] -= value_after(units, np.zeros_like(units), network.output)
         units = units_at(last_states[n], value, problem)
         errors[n] += mean_after(units, value)
     return errors
 
 
-def pair_units(state, other, network, problem):
-    """The inputs of the units at two states that differ in a few entries only."""
-    units, features = network.bias.copy(), inputs(other, problem)
-    add_inputs(units, features, network.weights)
-    other_units, difference = units.copy(), inputs(state, problem) - features
-    add_inputs(units, difference, network.weights)
-    return units, other_units, difference, features
-
-
-def next_value_differences(last_states, others, arrival_vectors, network, problem):
-    """The discounted mean of V_theta after the arrivals at every state last_states[n] at the end of a period minus that
-    at others[n], where the arrival vectors replace the expectation."""
-    horizon, differences = len(problem.overtime_costs), np.zeros(len(last_states), np.float32)
-    after = Network(network.bias, weights_after(network.weights, horizon), network.actions, network.outputs,
-                    network.constants)
-    changes = arrival_vectors @ network.weights[2 * horizon:]
-    for n in numba.prange(len(last_states)):
-        if np.any(last_states[n] != others[n]):
-            units, other_units, _, _ = pair_units(last_states[n], others[n], after, problem)
-            for j in range(len(changes)):
-                differences[n] += (value_after(units, changes[j], network.outputs[0])
-                                   - value_after(other_units, changes[j], network.outputs[0]))
-    return differences * np.float32(problem.discount_factor / len(changes))
-
-
-def feasible_actions(slots, waiting, problem):
-    """The feasible atomic actions at a state. The last one ends the period."""
-    (window, num_types), actions = problem.waiting_costs.shape, []
-    for day in range(window):
-        for i in range(num_types):
-            if waiting[i] > 0 and most_slots(slots, day, i, problem.treatments) <= problem.capacity:
-                actions.append(day * num_types + i)
-    actions.append(window * num_types)
-    return np.array(actions)
-
-
-def action_value(slots, waiting, units, action, network, problem):
-    """Equation (1): the atomic cost plus the value after it for one feasible atomic action at a state."""
-    change, output = np.zeros_like(units), int(action == problem.waiting_costs.size)
-    if output == 1:
-        cost = dot(waiting, problem.postponing_costs)
-    else:
-        cost = add_booking(change, slots, action // len(waiting), action % len(waiting), network, problem)
-    return cost + network.constants[output] + value_after(units, change, network.outputs[output])
-
-
-def compared_actions(states, number, seeds, network, problem):
-    """The atomic action of the policy at every state and then `number` other feasible ones, drawn without replacement
-    with probabilities proportional to 1 / k for the k-th one in the order of their values. Once all are drawn, -1."""
-    horizon, compared = len(problem.overtime_costs), np.full((len(states), number + 1), -1, np.int16)
-    for n in numba.prange(len(states)):
-        np.random.seed(seeds[n])
-        state = states[n].astype(np.float32)
-        slots, waiting, units = state[:horizon], state[horizon:], units_at(state, network, problem)
-        actions = feasible_actions(slots, waiting, problem)
-        values = np.array([action_value(slots, waiting, units, action, network, problem) for action in actions])
-        drawn = np.argsort(np.arange(len(actions)) * np.random.exponential(1, len(actions)))[:number + 1]
-        compared[n, :len(drawn)] = actions[np.argsort(values)][drawn]
-    return compared
-
-
-def costs_to_go(states, actions, network, value, problem):
-    """Equation (2) for the atomic actions[n] of every state states[n]: the cost until the period ends if the greedy
-    atomic actions follow, plus the mean of V_theta after it. Infinity where the atomic action is -1."""
-    horizon, values = len(problem.overtime_costs), np.full(actions.shape, np.inf, np.float32)
-    for n in numba.prange(len(states)):
-        for k in np.flatnonzero(actions[n] >= 0):
-            state = states[n].astype(np.float32)
-            before = state[:horizon].copy()
-            decision = greedy_decision(state, actions[n, k], network, problem)
-            values[n, k] = (period_cost(before, state[:horizon], decision, problem)
-                            + mean_after(units_at(state, value, problem), value))
-    return values
-
-
 def best_decision(state, network, value, problem):
     """The decision with the lowest cost of the period plus mean of V_theta after it among that of the policy and those
-    in which the policy goes on after any feasible atomic action. Without a V_theta, that of the policy. Returns it
-    after its cost."""
-    horizon, lowest = len(problem.overtime_costs), np.inf
-    best = 0.0, np.zeros(problem.patient_costs.shape, np.float32)
-    first = np.array([POLICY])
-    if len(value.bias) > 0:
-        first = np.append(first, feasible_actions(state[:horizon], state[horizon:], problem))
-    for action in first:
-        after = state.astype(np.float32)
-        cost, _, decision = finish_period(after, action, network, value, problem)
-        total = cost + mean_after(units_at(after, value, problem), value)
+    in which the policy goes on after any feasible booking. Returns it after its cost."""
+    after = state.copy()
+    cost, decision = finish_period(after, network, value, problem)
+    lowest, best = cost + mean_after(units_at(after, value, problem), value), (cost, decision)
+    for action in np.flatnonzero(booking_values(state, units_at(state, network, problem), network, problem) < np.inf):
+        after = state.copy()
+        cost = take(after, action, problem)
+        rest, decision = finish_period(after, network, value, problem)
+        total = cost + rest + mean_after(units_at(after, value, problem), value)
         if total < lowest:
-            lowest, best = total, (cost, decision)
+            decision.ravel()[action] += 1
+            lowest, best = total, (cost + rest, decision)
     return best
 
 
-def compiled_network(rows, constants, mean, scale, unit_cost, action_inputs, horizon):
-    """The Network of the coefficients of a network with standardized inputs. rows: the bias of the hidden units, their
-    weights for every input and their weights in every output. The inputs of a Network are not standardized, and its
-    slots of a day include the overtime slots."""
-    weights = rows[1:1 + len(scale)] / scale.reshape(-1, 1)
+def compiled_network(rows, mean, scale, unit_cost, horizon):
+    """The Network of the coefficients of V_theta with standardized inputs, without actions. rows: the bias of the
+    hidden units, their weights for every input and their weights in the output. The inputs of a Network are not
+    standardized, and its slots of a day include the overtime slots."""
+    weights = rows[1:-1] / scale.reshape(-1, 1)
     bias = rows[0] - mean @ weights
     weights[horizon:2 * horizon] -= weights[:horizon]
-    return Network(bias, weights, action_inputs @ weights, unit_cost * rows[1 + len(scale):], unit_cost * constants)
+    return Network(bias, weights, weights[:0], unit_cost * rows[-1])
 
 
-def coefficient_gradients(rows, constants, mean, scale, unit_cost, horizon):
-    """The gradients with respect to the coefficients from those with respect to their compiled_network."""
-    weights = rows[1:1 + len(scale)]
-    weights[:horizon] -= weights[horizon:2 * horizon]
-    for e in range(len(scale)):
-        weights[e] = (weights[e] - mean[e] * rows[0]) / scale[e]
-    rows[1 + len(scale):] *= unit_cost
-    return rows, unit_cost * constants
+def network_inputs(pairs, batch, later, mean, scale, problem):
+    """A one for the bias and the standardized (u, v, w), for the two states of every pair pairs[batch[n]], one after
+    the other, or for those `later` periods after them without arrivals."""
+    horizon = len(problem.overtime_costs)
+    x = np.zeros((2 * len(batch), 1 + len(mean)), np.float32)
+    for r in range(len(x)):
+        state = pairs[batch[r // 2], r % 2]
+        for d in range(horizon - later):
+            overtime = max(state[later + d] - problem.regular_capacity, np.float32(0))
+            x[r, 1 + d], x[r, 1 + horizon + d] = state[later + d] - overtime, overtime
+        for i in range(horizon, len(state)):
+            x[r, 1 + horizon + i] = state[i]
+        for e in range(len(mean)):
+            x[r, 1 + e] = (x[r, 1 + e] - mean[e]) / scale[e]
+        x[r, 0] = 1
+    return x
 
 
-def adam_step(values, gradient, first, second, step, learning_rate):
-    """Step number step of Adam (Kingma and Ba 2015), in place. first and second are its running means of the gradient
-    and of the squared gradient."""
-    first += np.float32(0.1) * (gradient - first)
-    second += np.float32(0.001) * (gradient * gradient - second)
+def difference_gradient(gradient, pairs, last_pairs, costs, batch, arrival_vectors, coefficients, mean, scale,
+                        unit_cost, problem):
+    """gradient becomes that of the sum of the losses of line 5 over the pairs pairs[batch[n]] in the coefficients: the
+    absolute differences between the one-period errors of V_theta in the two states. The periods end in last_pairs,
+    their costs differ by costs, and the arrival vectors replace the expectation, which is held fixed."""
+    hidden, output, num_types = coefficients[:-1], unit_cost * coefficients[-1], arrival_vectors.shape[1]
+    x = network_inputs(pairs, batch, 0, mean, scale, problem)
+    units = np.maximum(x @ hidden, np.float32(0))
+    values, slopes = units @ output, np.empty(len(x), np.float32)
+    errors = values[::2] - values[1::2] - costs[batch]
+    changes = (arrival_vectors / scale[-num_types:]) @ hidden[-num_types:]
+    later_units = network_inputs(last_pairs, batch, 1, mean, scale, problem) @ hidden
+    for n in range(len(batch)):
+        for j in range(len(changes)):
+            errors[n] -= problem.discount_factor / len(changes) * (
+                value_after(later_units[2 * n], changes[j], output)
+                - value_after(later_units[2 * n + 1], changes[j], output))
+    slopes[::2], slopes[1::2] = np.sign(errors), -np.sign(errors)
+    gradient[-1] = unit_cost * (slopes @ units)
+    for r in range(len(x)):
+        for k in range(len(output)):
+            units[r, k] = slopes[r] * output[k] if units[r, k] > 0 else np.float32(0)
+    np.dot(x.T, units, gradient[:-1])
+
+
+def gradient_step(coefficients, means, parts, step, learning_rate, batch, pairs, last_pairs, costs, arrival_vectors,
+                  mean, scale, unit_cost, problem):
+    """Step number step of Adam (Kingma and Ba 2015), in place, for the mean of the losses of difference_gradient over
+    the batch. means are the running means of the gradient and of its square, and parts[thread] is the part of the
+    gradient that a thread computes."""
+    threads = len(parts)
+    for thread in numba.prange(threads):
+        difference_gradient(parts[thread], pairs, last_pairs, costs, batch[thread::threads], arrival_vectors,
+                            coefficients, mean, scale, unit_cost, problem)
     rate, correction = np.float32(learning_rate / (1 - 0.9 ** step)), np.float32(1 / np.sqrt(1 - 0.999 ** step))
-    values -= rate * first / (np.sqrt(second) * correction + np.float32(1e-8))
-
-
-def add_gradient(gradient, slope, output, state, units, network, problem):
-    """Adds slope times the gradient of an output at a state to the rows of gradient, which belong to the bias, the
-    weights and the outputs of the network."""
-    slopes, factors = slope * network.outputs[output] * (units > 0), inputs(state, problem)
-    add(gradient[0], np.float32(1), slopes)
-    for e in np.flatnonzero(factors):
-        add(gradient[1 + e], factors[e], slopes)
-    add(gradient[1 + len(factors) + output], slope, np.maximum(units, np.float32(0)))
-
-
-def add_difference_gradient(gradient, slope, units, other_units, difference, factors, network):
-    """Adds slope times the gradient of V_theta at a state minus V_theta at another one, with the results of pair_units.
-    The two states differ in a few entries only, and most units are above 0 at both or at none."""
-    slopes, rest = np.empty_like(units), np.empty_like(units)
-    for k in range(len(units)):
-        weight = slope * network.outputs[0, k]
-        slopes[k] = weight * (units[k] > 0)
-        rest[k] = slopes[k] - weight * (other_units[k] > 0)
-        gradient[-1, k] += slope * (max(units[k], np.float32(0)) - max(other_units[k], np.float32(0)))
-    switched = np.flatnonzero(rest)
-    for k in switched:
-        gradient[0, k] += rest[k]
-    for e in np.flatnonzero(factors):
-        row = gradient[1 + e]
-        for k in switched:
-            row[k] += factors[e] * rest[k]
-    for e in np.flatnonzero(difference):
-        add(gradient[1 + e], difference[e], slopes)
-
-
-def summed(parts):
-    """The sum of the gradients of all threads."""
-    rows = np.empty(parts.shape[1:], np.float32)
-    for row in numba.prange(len(rows)):
-        rows[row] = parts[0, row]
-        for thread in range(1, len(parts)):
-            add(rows[row], np.float32(1), parts[thread, row])
-    return rows
-
-
-def difference_loss(states, others, targets, weights, network, problem, threads):
-    """The mean absolute error of V_theta at every state states[n] minus V_theta at others[n] against targets[n], or the
-    mean of the weighted squared errors if there are weights. Returns the same as selection_loss."""
-    losses, parts = np.zeros(threads), np.empty((threads, 2 + len(network.weights), len(network.bias)), np.float32)
-    none = np.zeros_like(network.bias)
-    for thread in numba.prange(threads):
-        parts[thread] = 0
-        for n in range(thread, len(states), threads):
-            units, other_units, difference, factors = pair_units(states[n], others[n], network, problem)
-            error = (value_after(units, none, network.outputs[0]) - value_after(other_units, none, network.outputs[0])
-                     - targets[n])
-            loss, slope = (abs(error), np.sign(error)) if weights is None else (
-                weights[n] * error ** 2, 2 * weights[n] * error)
-            losses[thread] += loss
-            add_difference_gradient(parts[thread], np.float32(slope / len(states)), units, other_units, difference,
-                                    factors, network)
-    return losses.sum() / len(states), summed(parts), np.zeros(1, np.float32)
-
-
-def selection_loss(states, actions, G, network, problem, threads):
-    """Equation (4) for the atomic actions[n] of every state states[n]: the mean of an upper bound on how much higher G
-    of the atomic action with the lowest action_value is than the lowest G. The bound is convex in the action values
-    (the SPO+ loss of Elmachtoub and Grigas 2022), and only its factor 2 makes them the mean of G if the errors of G are
-    symmetric. Returns it and its gradient with respect to the bias, the weights and the outputs of the network, one
-    after the other in the rows, and to its constants."""
-    horizon, num_types, end = len(problem.overtime_costs), len(problem.treatments), problem.waiting_costs.size
-    losses, constants = np.zeros(threads), np.zeros((threads, 2), np.float32)
-    parts = np.empty((threads, 3 + len(network.weights), len(network.bias)), np.float32)
-    for thread in numba.prange(threads):
-        parts[thread] = 0
-        for n in range(thread, len(states), threads):
-            state = states[n].astype(np.float32)
-            slots, waiting, units = state[:horizon], state[horizon:], units_at(state, network, problem)
-            margins = np.full(actions.shape[1], np.inf, np.float32)
-            for k in np.flatnonzero(actions[n] >= 0):
-                margins[k] = 2 * action_value(slots, waiting, units, actions[n, k], network, problem) - G[n, k]
-            best, lowest = G[n].argmin(), margins.argmin()
-            losses[thread] += margins[best] - margins[lowest]
-            if best != lowest:
-                for k, slope in ((best, np.float32(2 / len(states))), (lowest, np.float32(-2 / len(states)))):
-                    action, after = actions[n, k], state.copy()
-                    if action != end:
-                        day, i = divmod(action, num_types)
-                        after[day:day + problem.treatments.shape[1]] += problem.treatments[i]
-                        after[horizon + i] -= 1
-                    output = int(action == end)
-                    constants[thread, output] += slope
-                    add_gradient(parts[thread], slope, output, after, units_at(after, network, problem), network,
-                                 problem)
-    return losses.sum() / len(states), summed(parts), constants.sum(axis=0)
+    for row in numba.prange(len(coefficients)):
+        gradient = np.zeros_like(coefficients[row])
+        for thread in range(threads):
+            add(gradient, np.float32(1 / len(batch)), parts[thread, row])
+        first, second, values = means[0, row], means[1, row], coefficients[row]
+        for k in range(len(gradient)):
+            first[k] += np.float32(0.1) * (gradient[k] - first[k])
+            second[k] += np.float32(0.001) * (gradient[k] * gradient[k] - second[k])
+            values[k] -= rate * first[k] / (np.sqrt(second[k]) * correction + np.float32(1e-8))
 
 
 weights_after = numba.njit(weights_after, error_model='numpy', cache=True)
 add = numba.njit(add, fastmath=True, error_model='numpy', cache=True)
 dot = numba.njit(dot, fastmath=True, error_model='numpy', cache=True)
 inputs = numba.njit(inputs, error_model='numpy', cache=True)
-add_inputs = numba.njit(add_inputs, error_model='numpy', cache=True)
+add_inputs = numba.njit(add_inputs, fastmath=True, error_model='numpy', cache=True)
 units_at = numba.njit(units_at, error_model='numpy', cache=True)
 value_after = numba.njit(value_after, fastmath=True, error_model='numpy', cache=True)
 mean_after = numba.njit(mean_after, fastmath=True, error_model='numpy', cache=True)
 mean_slopes = numba.njit(mean_slopes, fastmath=True, error_model='numpy', cache=True)
 add_booking = numba.njit(add_booking, error_model='numpy', cache=True)
 most_slots = numba.njit(most_slots, fastmath=True, error_model='numpy', cache=True)
-greedy_action = numba.njit(greedy_action, error_model='numpy', cache=True)
-greedy_decision = numba.njit(greedy_decision, error_model='numpy', cache=True)
+booking_values = numba.njit(booking_values, error_model='numpy', cache=True)
 overtime_cost = numba.njit(overtime_cost, fastmath=True, error_model='numpy', cache=True)
+take = numba.njit(take, error_model='numpy', cache=True)
+greedy_bookings = numba.njit(greedy_bookings, error_model='numpy', cache=True)
+greedy_decision = numba.njit(greedy_decision, error_model='numpy', cache=True)
 period_cost = numba.njit(period_cost, error_model='numpy', cache=True)
-carry_out = numba.njit(carry_out, error_model='numpy', cache=True)
+combine = numba.njit(combine, fastmath=True, error_model='numpy', cache=True)
 single_changes = numba.njit(single_changes, error_model='numpy', cache=True)
+double_changes = numba.njit(double_changes, error_model='numpy', cache=True)
+carry_out_first = numba.njit(carry_out_first, error_model='numpy', cache=True)
 improve = numba.njit(improve, error_model='numpy', cache=True)
 finish_period = numba.njit(finish_period, error_model='numpy', cache=True)
 start_period = numba.njit(start_period, error_model='numpy', cache=True)
+other_action = numba.njit(other_action, error_model='numpy', cache=True)
 simulated_paths = numba.njit(simulated_paths, parallel=True, error_model='numpy', cache=True)
 simulated_periods = numba.njit(simulated_periods, parallel=True, error_model='numpy', cache=True)
-states_after = numba.njit(states_after, parallel=True, error_model='numpy', cache=True)
 simulated_branches = numba.njit(simulated_branches, parallel=True, error_model='numpy', cache=True)
 one_period_errors = numba.njit(one_period_errors, parallel=True, error_model='numpy', cache=True)
-pair_units = numba.njit(pair_units, error_model='numpy', cache=True)
-next_value_differences = numba.njit(next_value_differences, parallel=True, error_model='numpy', cache=True)
-feasible_actions = numba.njit(feasible_actions, error_model='numpy', cache=True)
-action_value = numba.njit(action_value, error_model='numpy', cache=True)
-compared_actions = numba.njit(compared_actions, parallel=True, error_model='numpy', cache=True)
-costs_to_go = numba.njit(costs_to_go, parallel=True, error_model='numpy', cache=True)
 best_decision = numba.njit(best_decision, error_model='numpy', cache=True)
-compiled_network = numba.njit(compiled_network, error_model='numpy', cache=True)
-coefficient_gradients = numba.njit(coefficient_gradients, fastmath=True, error_model='numpy', cache=True)
-adam_step = numba.njit(adam_step, fastmath=True, error_model='numpy', cache=True)
-add_gradient = numba.njit(add_gradient, fastmath=True, error_model='numpy', cache=True)
-add_difference_gradient = numba.njit(add_difference_gradient, fastmath=True, error_model='numpy', cache=True)
-summed = numba.njit(summed, parallel=True, error_model='numpy', cache=True)
-difference_loss = numba.njit(difference_loss, parallel=True, error_model='numpy', cache=True)
-selection_loss = numba.njit(selection_loss, parallel=True, error_model='numpy', cache=True)
+compiled_network = numba.njit(compiled_network, parallel=True, error_model='numpy', cache=True)
+network_inputs = numba.njit(network_inputs, fastmath=True, error_model='numpy', cache=True)
+difference_gradient = numba.njit(difference_gradient, fastmath=True, error_model='numpy', cache=True)
+gradient_step = numba.njit(gradient_step, parallel=True, fastmath=True, error_model='numpy', cache=True)

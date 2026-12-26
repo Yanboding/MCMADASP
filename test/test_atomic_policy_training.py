@@ -641,18 +641,15 @@ def test_generation_rejects_an_unknown_activation(tmp_path, spec):
 
 # ----- generate_params train --method atomic_coupled_rollouts, and run.py -----
 
-COUPLED_STATE_KEYS = {'uid', 'record', 'policy_coefficients', 'value_coefficients', 'iteration', 'finished', 'log',
-                      'iteration_coefficients', 'new_coefficients', 'kept', 'added'}
+COUPLED_STATE_KEYS = {'uid', 'record', 'policy_coefficients', 'iteration', 'finished', 'log', 'iteration_coefficients',
+                      'new_coefficients', 'kept', 'added'}
 SMALL_COUPLED_AGENT_ARGS = {
     'sample_path_length_proposal': {'type': 'geometric', 'discount_factor_proposal': 0.5},
-    'policy_network_spec': {'hidden_sizes': [8]},
-    'sampling_interval': 2,
-    'branch_interval': 2,
-    'compared_number': 3,
+    'value_network_spec': {'hidden_sizes': [8]},
+    'sampling_interval': 4,
     'max_iterations': 3,
     'least_decrease': -1e12,
-    'value_epochs': 1,
-    'policy_epochs': 1,
+    'epochs': 1,
     'batch_size': 64,
     'update_threads': 1,
 }
@@ -669,8 +666,7 @@ def small_coupled_record(tmp_path, agent_args=SMALL_COUPLED_AGENT_ARGS):
 
 
 def test_coupled_training_record_has_the_keys_and_the_starting_values_of_the_spec(tmp_path):
-    numbers = {'sampling_interval': 3, 'branch_interval': 2, 'compared_number': 8}
-    records = coupled_commands(tmp_path, agent_args=numbers)
+    records = coupled_commands(tmp_path, agent_args={'sampling_interval': 3})
     assert [record['mutate_val'] for record in records] == [6, 7, 8]
     assert len({record['uid'] for record in records}) == 3
     for record in records:
@@ -678,28 +674,24 @@ def test_coupled_training_record_has_the_keys_and_the_starting_values_of_the_spe
         assert record['atomic_policy_training'] is True
         assert record['agent_args'] == {'agent_name': 'atomic_coupled_rollouts', 'agent_args': {
             'sample_path_length_proposal': {'type': 'geometric', 'discount_factor_proposal': 0.99},
-            'policy_network_spec': {'hidden_sizes': [512], 'activation': 'relu'},
-            **numbers,
+            'value_network_spec': {'hidden_sizes': [512], 'activation': 'relu'},
+            'sampling_interval': 3,
             'max_iterations': 100,
             'least_decrease': 0.0,
-            'value_epochs': 16,
-            'policy_epochs': 10,
-            'batch_size': 512,
-            'value_batch_size': 128,
-            'value_learning_rate': 0.0005,
-            'policy_learning_rate': 0.003,
+            'epochs': 16,
+            'batch_size': 128,
+            'learning_rate': 0.0005,
             'seed': 0,
         }}
 
 
-@pytest.mark.parametrize('name', ['sampling_interval', 'branch_interval', 'compared_number'])
-@pytest.mark.parametrize('number', [None, 0])
-def test_coupled_agent_args_need_three_positive_numbers(tmp_path, name, number):
-    with pytest.raises(ValueError, match=name):
-        small_coupled_record(tmp_path, {**SMALL_COUPLED_AGENT_ARGS, name: number})
+@pytest.mark.parametrize('interval', [None, 0])
+def test_coupled_agent_args_need_a_positive_sampling_interval(tmp_path, interval):
+    with pytest.raises(ValueError, match='sampling_interval'):
+        small_coupled_record(tmp_path, {**SMALL_COUPLED_AGENT_ARGS, 'sampling_interval': interval})
 
 
-@pytest.mark.parametrize('field', ['clip_parameter', 'value_network_spec', 'penalty', 'workers'])
+@pytest.mark.parametrize('field', ['clip_parameter', 'policy_network_spec', 'penalty', 'workers'])
 def test_coupled_agent_args_reject_the_fields_of_the_other_trainings(tmp_path, field):
     with pytest.raises(ValueError, match='unknown atomic policy training agent_args'):
         small_coupled_record(tmp_path, {**SMALL_COUPLED_AGENT_ARGS, field: 1})
@@ -747,10 +739,7 @@ def test_build_policy_agent_loads_the_policy_of_a_coupled_training(tmp_path, for
     args = {'training_experiment_name': record['experiment_name'], 'training_uid': record['uid']}
     agent = run.build_policy_agent(env, 'atomic_ppo', args)
     second = run.build_policy_agent(env, 'atomic_ppo', {**args, 'iteration': 2})
-    best = saved['policy_coefficients'], saved['value_coefficients']
-    for policy, coefficients in ((agent, best), (second, saved['iteration_coefficients'][1])):
-        for network, expected in zip((policy.policy_network, policy.value_network), coefficients):
-            for name, value in expected.items():
-                np.testing.assert_array_equal(network_coefficients(network)[name], value)
-    first = run.build_policy_agent(env, 'atomic_ppo', {**args, 'iteration': 1})
-    assert len(first.policy[1].bias) == 0 < len(agent.policy[1].bias) and first.seed == agent.seed == 4
+    for policy, coefficients in ((agent, saved['policy_coefficients']), (second, saved['iteration_coefficients'][1])):
+        for name, value in coefficients.items():
+            np.testing.assert_array_equal(network_coefficients(policy.value_network)[name], value)
+    assert second.seed == agent.seed == 4

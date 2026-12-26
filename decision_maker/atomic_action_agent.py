@@ -77,8 +77,9 @@ class AtomicActionAgent(InfiniteRTAgent):
         feature_scale[feature_scale <= 0] = 1.0
         self.feature_scale = feature_scale
 
-        self.policy_network = build_policy_network(
-            env, dict(policy_network_spec), np.random.default_rng([self.seed, 0, _POLICY_NETWORK_STREAM]))
+        if policy_network_spec is not None:
+            self.policy_network = build_policy_network(
+                env, dict(policy_network_spec), np.random.default_rng([self.seed, 0, _POLICY_NETWORK_STREAM]))
         if policy_coefficients is not None:
             load_network_coefficients(self.policy_network, policy_coefficients)
 
